@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DNA Sequence Aligner</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M9 3c0 8 14 10 14 18s-14 2-14 8M23 3c0 8-14 10-14 18s14 2 14 8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M11 8h10M12 13h8M12 19h8M11 24h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity=".55"/>
+        </svg>
+        <div>
+          <h1>DNA Sequence Aligner</h1>
+          <p class="sub">Banded Needleman–Wunsch alignment, k-mer analysis and array vs linked-list benchmarks, computed by the C++ engine</p>
+        </div>
+      </div>
+      <span id="engine" class="engine" title="Status of build/dna_align">checking engine…</span>
+    </div>
+    <nav class="wrap tabs" role="tablist">
+      <button role="tab" class="tab" aria-selected="true" data-tab="align">Align</button>
+      <button role="tab" class="tab" aria-selected="false" data-tab="kmers">Frequent k-mers</button>
+      <button role="tab" class="tab" aria-selected="false" data-tab="ops">Sequence operations</button>
+      <button role="tab" class="tab" aria-selected="false" data-tab="perf">Performance</button>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    <!-- ============================================================ ALIGN -->
+    <section id="tab-align" class="panel" role="tabpanel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Input sequences</h2>
+          <div class="gen">
+            <label>Length <input id="gen-n" type="number" min="1" max="1000000" value="100000"></label>
+            <label>Mutation % <input id="gen-rate" type="number" min="0" max="100" step="0.5" value="3"></label>
+            <label>Seed <input id="gen-seed" type="number" min="0" value="42"></label>
+            <button id="gen-btn" class="btn">Generate random pair</button>
+          </div>
+        </div>
+        <div class="seq-grid">
+          <div class="seq-box">
+            <div class="seq-label"><span>Sequence A</span><span class="count" id="count-a">0 bp</span>
+              <label class="file-btn">Load FASTA<input type="file" id="file-a" accept=".fa,.fasta,.fna,.txt,.seq"></label></div>
+            <textarea id="seq-a" spellcheck="false" placeholder="Paste DNA (A C G T N) or FASTA…">GATTACAGATTACACCGTAGGCTAACGTTAGC</textarea>
+          </div>
+          <div class="seq-box">
+            <div class="seq-label"><span>Sequence B</span><span class="count" id="count-b">0 bp</span>
+              <label class="file-btn">Load FASTA<input type="file" id="file-b" accept=".fa,.fasta,.fna,.txt,.seq"></label></div>
+            <textarea id="seq-b" spellcheck="false" placeholder="Paste DNA (A C G T N) or FASTA…">GATTCAGATTACAACCGTAGCTAACGTTTAGC</textarea>
+          </div>
+        </div>
+        <div class="actions">
+          <details class="opts">
+            <summary>Options</summary>
+            <div class="opt-row">
+              <label>Initial band <input id="opt-band" type="number" min="1" max="4096" value="32"></label>
+              <label>Max band <input id="opt-maxband" type="number" min="1" max="4096" value="1024"></label>
+              <label>k for Jaccard <input id="opt-k" type="number" min="1" max="31" value="12"></label>
+            </div>
+            <p class="hint">Scoring: match +1, mismatch −1, gap −2. The band doubles from the initial width until the result is proven optimal or reaches the maximum.</p>
+          </details>
+          <button id="align-btn" class="btn primary">Align sequences</button>
+        </div>
+        <div id="align-error" class="error" hidden></div>
+      </div>
+
+      <div id="align-results" hidden>
+        <div class="tiles" id="align-tiles"></div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Divergence along the alignment</h2>
+              <p class="hint">Share of columns that are mismatches or gaps, per window. Click to jump the viewer there.</p>
+            </div>
+          </div>
+          <div id="overview" class="chart"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Alignment</h2>
+            <div class="pager">
+              <span class="legend-inline">
+                <span class="key"><i class="sw sw-match"></i>match</span>
+                <span class="key"><i class="sw sw-mis"></i>mismatch</span>
+                <span class="key"><i class="sw sw-gap"></i>gap</span>
+              </span>
+              <button id="pg-prev" class="btn sm" aria-label="Previous page">‹ Prev</button>
+              <span id="pg-info" class="pg-info"></span>
+              <button id="pg-next" class="btn sm" aria-label="Next page">Next ›</button>
+              <label class="jump">Column <input id="pg-jump" type="number" min="1" value="1"></label>
+              <button id="pg-diff" class="btn sm">Next difference</button>
+            </div>
+          </div>
+          <pre id="viewer" class="viewer" aria-label="Alignment viewer"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ KMERS -->
+    <section id="tab-kmers" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Frequent subsequences</h2>
+            <p class="hint">Every k-mer is packed into a 64-bit integer (2 bits per base) and counted in a hash table with a rolling update, O(n). The top entries come from a size-K min-heap.</p>
+          </div>
+        </div>
+        <div class="seq-box">
+          <div class="seq-label"><span>Sequence</span><span class="count" id="count-k">0 bp</span>
+            <button id="km-use-a" class="btn sm ghost">Use sequence A</button>
+            <label class="file-btn">Load FASTA<input type="file" id="file-k" accept=".fa,.fasta,.fna,.txt,.seq"></label></div>
+          <textarea id="seq-k" spellcheck="false" placeholder="Paste DNA or FASTA…"></textarea>
+        </div>
+        <div class="actions">
+          <div class="opt-row">
+            <label>k <input id="km-k" type="number" min="1" max="31" value="8"></label>
+            <label>Top <input id="km-top" type="number" min="1" max="200" value="15"></label>
+          </div>
+          <button id="km-btn" class="btn primary">Count k-mers</button>
+        </div>
+        <div id="km-error" class="error" hidden></div>
+      </div>
+      <div id="km-results" hidden>
+        <div class="tiles" id="km-tiles"></div>
+        <div class="card">
+          <div class="card-head"><h2 id="km-chart-title">Most frequent k-mers</h2></div>
+          <div id="km-chart" class="chart"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ OPS -->
+    <section id="tab-ops" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Sequence operations</h2>
+            <p class="hint">The same script runs on the array and the doubly linked list. Each operation is timed separately on each structure. On short sequences every operation takes nanoseconds, so use “Random 100,000 bp” to see the structural difference.</p>
+          </div>
+        </div>
+        <div class="ops-grid">
+          <div class="seq-box">
+            <div class="seq-label"><span>Starting sequence</span><span class="count" id="count-o">0 bp</span>
+              <button id="ops-random" class="btn sm ghost">Random 100,000 bp</button></div>
+            <textarea id="seq-o" spellcheck="false">ACGTTGCAACGTGATTACAGATTACA</textarea>
+          </div>
+          <div class="seq-box">
+            <div class="seq-label"><span>Script</span><span class="count">one operation per line</span></div>
+            <textarea id="ops-script" spellcheck="false">insert 4 GGG
+erase 0 2
+find GATTACA
+findall ACG
+at 10
+set 0 T
+at 0
+insert 0 TTTT
+erase 5 3</textarea>
+          </div>
+        </div>
+        <p class="hint mono-hint">insert POS FRAGMENT · erase POS LEN · find PATTERN [FROM] · findall PATTERN · at POS · set POS BASE · # comment</p>
+        <div class="actions">
+          <span></span>
+          <button id="ops-btn" class="btn primary">Run on both structures</button>
+        </div>
+        <div id="ops-error" class="error" hidden></div>
+      </div>
+      <div id="ops-results" hidden>
+        <div class="tiles" id="ops-tiles"></div>
+        <div class="card">
+          <div class="card-head"><h2>Step by step</h2></div>
+          <div class="table-wrap"><table id="ops-table" class="data"></table></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Final sequence</h2><span class="count" id="ops-final-note"></span></div>
+          <pre id="ops-preview" class="viewer small"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ PERF -->
+    <section id="tab-perf" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Array vs linked list</h2>
+            <p class="hint">Runs the C++ benchmark suite. Quick: n = 1,000 and 10,000 (about 1 s). Full: adds n = 100,000 (a few seconds).</p>
+          </div>
+          <div class="btn-row">
+            <button id="bench-quick" class="btn">Run quick</button>
+            <button id="bench-full" class="btn primary">Run full</button>
+          </div>
+        </div>
+        <div id="bench-error" class="error" hidden></div>
+        <div id="bench-empty" class="empty">Run the benchmark to see measured timings and memory for both structures.</div>
+        <div id="bench-results" hidden>
+          <div class="legend" aria-label="Legend">
+            <span class="key"><i class="dot s1"></i>Array</span>
+            <span class="key"><i class="dot s2"></i>Linked list</span>
+            <span class="hint">Both axes are logarithmic. Hover a chart for exact values.</span>
+          </div>
+          <div class="multiples" id="bench-charts"></div>
+        </div>
+      </div>
+      <div id="bench-tables" hidden>
+        <div class="card">
+          <div class="card-head"><h2>Timings</h2></div>
+          <div class="table-wrap"><table id="t-struct" class="data"></table></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Memory per structure</h2><p class="hint" id="node-note"></p></div></div>
+          <div class="table-wrap"><table id="t-mem" class="data"></table></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Alignment table memory (n = m)</h2><p class="hint">The full dynamic-programming table grows as n², while the banded table grows as n·w.</p></div></div>
+          <div class="table-wrap"><table id="t-alnmem" class="data"></table></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Adaptive banded alignment</h2></div>
+          <div class="table-wrap"><table id="t-aln" class="data"></table></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="tooltip" class="tooltip" role="status" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
