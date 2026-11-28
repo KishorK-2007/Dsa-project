@@ -46,8 +46,11 @@ std::string fmt(double v, const char* spec = "%.3f") {
 }
 
 std::size_t realNodeBytes() {
-#ifdef __APPLE__
+#if defined(__APPLE__)
     return malloc_good_size(DnaLinkedList::nodeBytes());
+#elif defined(__EMSCRIPTEN__)
+    // dlmalloc on wasm32: 4-byte header, 8-byte alignment, 16-byte minimum chunk.
+    return std::max<std::size_t>(16, (DnaLinkedList::nodeBytes() + 4 + 7) / 8 * 8);
 #else
     // glibc: 8-byte header, 16-byte alignment, 32-byte minimum chunk.
     return std::max<std::size_t>(32, (DnaLinkedList::nodeBytes() + 8 + 15) / 16 * 16);

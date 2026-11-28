@@ -199,9 +199,11 @@ int runJsonCommand(int argc, char** argv) {
         else if (cmd == "ops") jsonOps(argc, argv);
         else if (cmd == "bench") printJson(std::cout, runFullBenchmark(argc > 3 && std::string(argv[3]) == "quick"));
         else throw std::invalid_argument("unknown json command '" + cmd + "'");
+        std::cout.flush();
         return 0;
     } catch (const std::exception& e) {
         std::cout << "{\"error\":" << json::str(e.what()) << "}\n";
+        std::cout.flush();
         return 2;
     }
 }

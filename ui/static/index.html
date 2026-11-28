@@ -353,7 +353,7 @@
 
         <div id="bench-results" hidden>
           <div class="result-head">
-            <div><h2>Key findings</h2><p class="muted" id="bench-summary"></p></div>
+            <div><h2>Key findings</h2><p class="muted" id="bench-summary"></p><p class="muted small wasm-only">Measured in your browser with the WebAssembly build of the C++ engine. It uses 32-bit pointers, so list nodes are smaller, and timings are usually somewhat slower than the native build (<code>./start.sh</code>).</p></div>
             <button class="btn" id="bench-dl">Download CSV</button>
           </div>
           <div class="findings" id="findings"></div>

@@ -69,10 +69,27 @@ function toast(message, type = 'info', title = '') {
 }
 
 // ------------------------------------------------------------------ API
+/* Two interchangeable back ends run the same C++ code:
+   - "server": ./start.sh runs ui/server.py, which executes build/dna_align natively;
+   - "wasm":   on a static host (GitHub Pages) the engine is compiled to WebAssembly
+               (make web) and runs in a background worker inside the browser.
+   The back end is detected once: if api/health answers with JSON, use the server. */
+let backendPromise = null;
+const backend = () => (backendPromise ||= detectBackend());
+async function detectBackend() {
+  try {
+    const r = await fetch('api/health', { cache: 'no-store' });
+    if (r.ok && (r.headers.get('content-type') || '').includes('application/json')) return { kind: 'server', health: await r.json() };
+  } catch { /* no server: fall through */ }
+  return { kind: 'wasm' };
+}
+
 async function api(path, body) {
+  const b = await backend();
+  if (b.kind === 'wasm') return wasmApi(path.replace(/^\//, ''), body);
   let res;
   try {
-    res = await fetch(path, body === undefined ? {} : {
+    res = await fetch(path.replace(/^\//, ''), body === undefined ? {} : {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
   } catch {
@@ -83,6 +100,115 @@ async function api(path, body) {
   try { data = await res.json(); } catch { throw new Error(`The server returned an unexpected response (${res.status}).`); }
   if (!res.ok || data.error) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
+}
+
+// ------------------------------------------------------------------ WebAssembly back end
+const MAX_SEQ = 1000000;
+let worker = null, workerReady = null, nextId = 1;
+const pending = new Map();
+
+function startWorker() {
+  worker = new Worker('engine-worker.js');
+  workerReady = new Promise((resolve, reject) => {
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.type === 'ready') return resolve();
+      if (m.type === 'fatal') return reject(new Error(m.error));
+      const p = pending.get(m.id);
+      if (!p) return;
+      pending.delete(m.id);
+      if (m.fatal) restartWorker();
+      if (m.ok) p.resolve(m); else p.reject(new Error(m.fatal ? `The engine stopped: ${m.error}. It has been restarted.` : m.error));
+    };
+    worker.onerror = (ev) => {
+      ev.preventDefault();
+      const err = new Error('The WebAssembly engine could not be loaded.');
+      reject(err);
+      pending.forEach((p) => p.reject(err));
+      pending.clear();
+    };
+  });
+  return workerReady;
+}
+function restartWorker() {
+  try { worker.terminate(); } catch {}
+  pending.forEach((p) => p.reject(new Error('The engine was restarted.')));
+  pending.clear();
+  startWorker().catch(() => {});
+}
+async function runEngine(args, files = {}, read = []) {
+  if (!worker) startWorker();
+  await workerReady;
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, args, files, read });
+  });
+}
+async function runJson(args, files) {
+  const r = await runEngine(args, files);
+  let data;
+  try { data = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); }
+  catch { throw new Error(r.stderr || 'The engine returned unexpected output.'); }
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+
+// Same validation as ui/server.py.
+function cleanSequence(raw, name) {
+  if (typeof raw !== 'string') throw new Error(`${name} must be text`);
+  const seq = raw.split(/\r?\n/).filter((l) => !/^[>;]/.test(l)).join('').replace(/\s+/g, '');
+  const bad = [...new Set(seq.replace(/[ACGTNacgtn]/g, ''))].slice(0, 5);
+  if (bad.length) throw new Error(`${name} contains invalid characters: ${bad.join(' ')} (allowed: A C G T N)`);
+  if (seq.length > MAX_SEQ) throw new Error(`${name} is ${fmtInt(seq.length)} bases; the limit is ${fmtInt(MAX_SEQ)}`);
+  return seq;
+}
+function intParam(body, key, def, lo, hi) {
+  const v = body[key] === undefined || body[key] === '' ? def : Number(body[key]);
+  if (!Number.isInteger(v)) throw new Error(`${key} must be an integer`);
+  if (v < lo || v > hi) throw new Error(`${key} must be between ${lo} and ${hi}`);
+  return v;
+}
+
+async function wasmApi(path, body = {}) {
+  const [route, query = ''] = path.split('?');
+  switch (route) {
+    case 'api/align': {
+      const a = cleanSequence(body.a ?? '', 'Sequence A'), b = cleanSequence(body.b ?? '', 'Sequence B');
+      if (!a || !b) throw new Error('Both sequences are required');
+      const band = intParam(body, 'band', 32, 1, 4096);
+      const maxBand = intParam(body, 'maxBand', 1024, band, 4096);
+      const k = intParam(body, 'k', 12, 1, 31);
+      return runJson(['json', 'align', '/a.txt', '/b.txt', '--band', String(band), '--max-band', String(maxBand), '--k', String(k)],
+        { '/a.txt': a, '/b.txt': b });
+    }
+    case 'api/kmers': {
+      const seq = cleanSequence(body.seq ?? '', 'Sequence');
+      if (!seq) throw new Error('A sequence is required');
+      const k = intParam(body, 'k', 8, 1, 31), top = intParam(body, 'top', 20, 1, 200);
+      return runJson(['json', 'kmers', '/s.txt', String(k), String(top)], { '/s.txt': seq });
+    }
+    case 'api/ops': {
+      const seq = cleanSequence(body.seq ?? '', 'Sequence');
+      const script = body.script;
+      if (typeof script !== 'string' || !script.trim()) throw new Error('Add at least one operation');
+      if (script.split('\n').length > 501) throw new Error('At most 500 operations per run');
+      return runJson(['json', 'ops', '/s.txt', '/ops.txt'], { '/s.txt': seq, '/ops.txt': script });
+    }
+    case 'api/generate': {
+      const n = intParam(body, 'n', 10000, 1, MAX_SEQ), seed = intParam(body, 'seed', 42, 0, Number.MAX_SAFE_INTEGER);
+      const rate = Number(body.rate ?? 0.03);
+      if (!(rate >= 0 && rate <= 1)) throw new Error('rate must be between 0 and 1');
+      const r = await runEngine(['generate', String(n), String(rate), '/a.fa', '/b.fa', String(seed)], {}, ['/a.fa', '/b.fa']);
+      if (r.code !== 0) throw new Error(r.stderr || 'generate failed');
+      const strip = (t) => t.split('\n').filter((l) => !l.startsWith('>')).join('').trim();
+      return { a: strip(r.files['/a.fa']), b: strip(r.files['/b.fa']) };
+    }
+    case 'api/bench':
+      return runJson(['json', 'bench', ...(/quick=0/.test(query) ? [] : ['quick'])]);
+    default:
+      throw new Error('Unknown request ' + route);
+  }
 }
 
 // Runs fn with the button in a loading state and an elapsed-time counter.
@@ -110,8 +236,28 @@ function setEngine(ok, text) {
   e.querySelector('.engine-text').textContent = text;
 }
 async function checkHealth() {
+  const b = await backend();
+  if (b.kind === 'wasm') {
+    if (typeof WebAssembly !== 'object' || typeof Worker !== 'function') {
+      setEngine(false, 'Browser not supported');
+      toast('This browser cannot run WebAssembly. Use a current version of Chrome, Edge, Firefox or Safari.', 'error', 'Engine unavailable');
+      return;
+    }
+    setEngine(false, 'Loading engine…');
+    $('engine').classList.remove('bad');
+    try {
+      if (!worker) startWorker();
+      await workerReady;
+      setEngine(true, 'C++ engine ready (WebAssembly)');
+      document.body.classList.add('wasm');
+    } catch (e) {
+      setEngine(false, 'Engine failed to load');
+      toast(e.message, 'error', 'Engine unavailable');
+    }
+    return;
+  }
   try {
-    const r = await fetch('/api/health');
+    const r = await fetch('api/health', { cache: 'no-store' });
     const d = await r.json();
     if (d.engine) setEngine(true, 'C++ engine ready');
     else { setEngine(false, 'Engine not built'); toast(d.message || 'The C++ engine is not built.', 'error', 'Engine unavailable'); }
