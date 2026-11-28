@@ -4,230 +4,396 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DNA Sequence Aligner</title>
+  <meta name="description" content="Align long DNA sequences, find frequent subsequences and compare array vs linked-list performance.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231b64be'/%3E%3Cpath d='M11 6c0 7 10 8 10 13s-10 3-10 7M21 6c0 7-10 8-10 13s10 3 10 7' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
+  <script>
+    try { const t = localStorage.getItem('theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
 </head>
 <body>
-  <header class="top">
-    <div class="wrap">
-      <div class="brand">
-        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
-          <path d="M9 3c0 8 14 10 14 18s-14 2-14 8M23 3c0 8-14 10-14 18s14 2 14 8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-          <path d="M11 8h10M12 13h8M12 19h8M11 24h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity=".55"/>
-        </svg>
-        <div>
-          <h1>DNA Sequence Aligner</h1>
-          <p class="sub">Banded Needleman–Wunsch alignment, k-mer analysis and array vs linked-list benchmarks, computed by the C++ engine</p>
-        </div>
-      </div>
-      <span id="engine" class="engine" title="Status of build/dna_align">checking engine…</span>
+  <!-- Shown only when the page is opened as a file instead of through the server -->
+  <div id="file-guard" class="guard" hidden>
+    <div class="guard-card">
+      <div class="guard-icon">!</div>
+      <h1>Start the app with the launcher</h1>
+      <p>This page needs the local server that runs the C++ engine. Opening <code>index.html</code> directly cannot run any computation.</p>
+      <ol>
+        <li>Open Terminal in the project folder.</li>
+        <li>Run <code>./start.sh</code> (or <code>make ui</code>).</li>
+        <li>Your browser opens the app automatically.</li>
+      </ol>
     </div>
-    <nav class="wrap tabs" role="tablist">
-      <button role="tab" class="tab" aria-selected="true" data-tab="align">Align</button>
-      <button role="tab" class="tab" aria-selected="false" data-tab="kmers">Frequent k-mers</button>
-      <button role="tab" class="tab" aria-selected="false" data-tab="ops">Sequence operations</button>
-      <button role="tab" class="tab" aria-selected="false" data-tab="perf">Performance</button>
-    </nav>
-  </header>
+  </div>
 
-  <main class="wrap">
-    <!-- ============================================================ ALIGN -->
-    <section id="tab-align" class="panel" role="tabpanel">
-      <div class="card">
-        <div class="card-head">
-          <h2>Input sequences</h2>
-          <div class="gen">
-            <label>Length <input id="gen-n" type="number" min="1" max="1000000" value="100000"></label>
-            <label>Mutation % <input id="gen-rate" type="number" min="0" max="100" step="0.5" value="3"></label>
-            <label>Seed <input id="gen-seed" type="number" min="0" value="42"></label>
-            <button id="gen-btn" class="btn">Generate random pair</button>
-          </div>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32"><path d="M11 6c0 7 10 8 10 13s-10 3-10 7M21 6c0 7-10 8-10 13s10 3 10 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+        </span>
+        <div class="brand-text">
+          <strong>DNA Aligner</strong>
+          <span>Sequence analysis toolkit</span>
         </div>
-        <div class="seq-grid">
-          <div class="seq-box">
-            <div class="seq-label"><span>Sequence A</span><span class="count" id="count-a">0 bp</span>
-              <label class="file-btn">Load FASTA<input type="file" id="file-a" accept=".fa,.fasta,.fna,.txt,.seq"></label></div>
-            <textarea id="seq-a" spellcheck="false" placeholder="Paste DNA (A C G T N) or FASTA…">GATTACAGATTACACCGTAGGCTAACGTTAGC</textarea>
-          </div>
-          <div class="seq-box">
-            <div class="seq-label"><span>Sequence B</span><span class="count" id="count-b">0 bp</span>
-              <label class="file-btn">Load FASTA<input type="file" id="file-b" accept=".fa,.fasta,.fna,.txt,.seq"></label></div>
-            <textarea id="seq-b" spellcheck="false" placeholder="Paste DNA (A C G T N) or FASTA…">GATTCAGATTACAACCGTAGCTAACGTTTAGC</textarea>
-          </div>
-        </div>
-        <div class="actions">
-          <details class="opts">
-            <summary>Options</summary>
-            <div class="opt-row">
-              <label>Initial band <input id="opt-band" type="number" min="1" max="4096" value="32"></label>
-              <label>Max band <input id="opt-maxband" type="number" min="1" max="4096" value="1024"></label>
-              <label>k for Jaccard <input id="opt-k" type="number" min="1" max="31" value="12"></label>
-            </div>
-            <p class="hint">Scoring: match +1, mismatch −1, gap −2. The band doubles from the initial width until the result is proven optimal or reaches the maximum.</p>
-          </details>
-          <button id="align-btn" class="btn primary">Align sequences</button>
-        </div>
-        <div id="align-error" class="error" hidden></div>
       </div>
 
-      <div id="align-results" hidden>
-        <div class="tiles" id="align-tiles"></div>
+      <nav class="nav" aria-label="Sections">
+        <button class="nav-item" data-tab="align" aria-current="page">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h16"/><circle cx="17.5" cy="12" r="2"/></svg>
+          <span>Alignment</span>
+        </button>
+        <button class="nav-item" data-tab="kmers">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V10M10 20V4M15 20v-7M20 20v-4"/></svg>
+          <span>Frequent k-mers</span>
+        </button>
+        <button class="nav-item" data-tab="ops">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h3M10 6h10M4 12h9M16 12h4M4 18h5M12 18h8"/></svg>
+          <span>Sequence operations</span>
+        </button>
+        <button class="nav-item" data-tab="perf">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19l5-6 4 3 7-9"/><path d="M4 4v15h16"/></svg>
+          <span>Performance</span>
+        </button>
+      </nav>
+
+      <div class="side-foot">
+        <div id="engine" class="engine" title="Status of the C++ engine">
+          <span class="engine-dot"></span><span class="engine-text">Connecting…</span>
+        </div>
+        <label class="theme">
+          <span>Theme</span>
+          <select id="theme">
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+      </div>
+    </aside>
+
+    <main class="content">
+      <!-- ======================================================== ALIGNMENT -->
+      <section id="tab-align" class="page" aria-labelledby="h-align">
+        <header class="page-head">
+          <div>
+            <h1 id="h-align">Sequence alignment</h1>
+            <p>Global alignment with an adaptive banded Needleman–Wunsch algorithm. It handles sequences of 100,000+ bases in under a second.</p>
+          </div>
+        </header>
+
         <div class="card">
-          <div class="card-head">
+          <div class="card-toolbar">
+            <div class="toolbar-group">
+              <label class="field-inline">
+                <span>Sample data</span>
+                <select id="sample">
+                  <option value="">Choose…</option>
+                  <option value="demo">Short demo pair (32 bp)</option>
+                  <option value="10000:0.03">Random 10,000 bp · 3% mutated</option>
+                  <option value="100000:0.01">Random 100,000 bp · 1% mutated</option>
+                  <option value="100000:0.05">Random 100,000 bp · 5% mutated</option>
+                </select>
+              </label>
+              <button class="btn ghost" id="gen-toggle" aria-expanded="false" aria-controls="gen-panel">Custom random pair</button>
+            </div>
+            <div class="toolbar-group">
+              <button class="btn ghost" id="swap-btn" title="Swap sequences A and B">Swap A ↔ B</button>
+              <button class="btn ghost" id="clear-btn">Clear</button>
+            </div>
+          </div>
+
+          <div id="gen-panel" class="gen-panel" hidden>
+            <label class="field"><span>Length (bp)</span><input id="gen-n" type="number" min="1" max="1000000" value="50000"></label>
+            <label class="field"><span>Mutation rate (%)</span><input id="gen-rate" type="number" min="0" max="100" step="0.5" value="3"></label>
+            <label class="field"><span>Random seed</span><input id="gen-seed" type="number" min="0" value="42"></label>
+            <button class="btn" id="gen-btn">Generate</button>
+            <p class="muted small">Sequence B is a copy of A with substitutions (70%), insertions (15%) and deletions (15%).</p>
+          </div>
+
+          <div class="seq-grid">
+            <div class="seq-field" data-seq="a">
+              <div class="seq-head">
+                <span class="seq-title"><span class="seq-tag">A</span>Sequence A</span>
+                <span class="seq-meta" id="meta-a"></span>
+                <label class="link-btn">Upload<input type="file" id="file-a" accept=".fa,.fasta,.fna,.txt,.seq"></label>
+              </div>
+              <textarea id="seq-a" spellcheck="false" autocomplete="off" placeholder="Paste a DNA sequence (A, C, G, T, N) or FASTA, or drop a file here"></textarea>
+              <div class="seq-error" id="err-a" hidden></div>
+            </div>
+            <div class="seq-field" data-seq="b">
+              <div class="seq-head">
+                <span class="seq-title"><span class="seq-tag b">B</span>Sequence B</span>
+                <span class="seq-meta" id="meta-b"></span>
+                <label class="link-btn">Upload<input type="file" id="file-b" accept=".fa,.fasta,.fna,.txt,.seq"></label>
+              </div>
+              <textarea id="seq-b" spellcheck="false" autocomplete="off" placeholder="Paste a DNA sequence (A, C, G, T, N) or FASTA, or drop a file here"></textarea>
+              <div class="seq-error" id="err-b" hidden></div>
+            </div>
+          </div>
+
+          <div class="card-foot">
+            <div class="params">
+              <label class="field compact"><span>Initial band</span><input id="opt-band" type="number" min="1" max="4096" value="32"></label>
+              <label class="field compact"><span>Max band</span><input id="opt-maxband" type="number" min="1" max="4096" value="1024"></label>
+              <label class="field compact"><span>k (similarity)</span><input id="opt-k" type="number" min="1" max="31" value="12"></label>
+              <span class="muted small params-note">Scoring: match +1 · mismatch −1 · gap −2</span>
+            </div>
+            <button class="btn primary lg" id="align-btn" data-primary>
+              <span class="btn-label">Align sequences</span><kbd>⌘↵</kbd>
+            </button>
+          </div>
+        </div>
+
+        <div id="align-empty" class="empty">
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 16h32M8 24h20M8 32h32" /></svg>
+          <h3>No alignment yet</h3>
+          <p>Choose sample data or paste two sequences, then select <strong>Align sequences</strong>.</p>
+        </div>
+
+        <div id="align-results" hidden>
+          <div class="result-head">
             <div>
-              <h2>Divergence along the alignment</h2>
-              <p class="hint">Share of columns that are mismatches or gaps, per window. Click to jump the viewer there.</p>
+              <h2>Results</h2>
+              <p class="muted" id="align-summary"></p>
+            </div>
+            <div class="toolbar-group">
+              <button class="btn" id="dl-aln">Download alignment</button>
+              <button class="btn" id="dl-json">Download report</button>
             </div>
           </div>
-          <div id="overview" class="chart"></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2>Alignment</h2>
-            <div class="pager">
-              <span class="legend-inline">
-                <span class="key"><i class="sw sw-match"></i>match</span>
-                <span class="key"><i class="sw sw-mis"></i>mismatch</span>
-                <span class="key"><i class="sw sw-gap"></i>gap</span>
-              </span>
-              <button id="pg-prev" class="btn sm" aria-label="Previous page">‹ Prev</button>
-              <span id="pg-info" class="pg-info"></span>
-              <button id="pg-next" class="btn sm" aria-label="Next page">Next ›</button>
-              <label class="jump">Column <input id="pg-jump" type="number" min="1" value="1"></label>
-              <button id="pg-diff" class="btn sm">Next difference</button>
+
+          <div class="kpis" id="align-kpis"></div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title"><h3>Column composition</h3></div>
+              <div id="composition"></div>
+            </div>
+            <div class="card">
+              <div class="card-title"><h3>Details</h3></div>
+              <dl class="details" id="align-details"></dl>
             </div>
           </div>
-          <pre id="viewer" class="viewer" aria-label="Alignment viewer"></pre>
-        </div>
-      </div>
-    </section>
 
-    <!-- ============================================================ KMERS -->
-    <section id="tab-kmers" class="panel" role="tabpanel" hidden>
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>Frequent subsequences</h2>
-            <p class="hint">Every k-mer is packed into a 64-bit integer (2 bits per base) and counted in a hash table with a rolling update, O(n). The top entries come from a size-K min-heap.</p>
+          <div class="card">
+            <div class="card-title">
+              <div><h3>Divergence along the alignment</h3><p class="muted small">Share of columns that are mismatches or gaps in each window. Click a point to open that region below.</p></div>
+            </div>
+            <div id="overview" class="chart"></div>
           </div>
-        </div>
-        <div class="seq-box">
-          <div class="seq-label"><span>Sequence</span><span class="count" id="count-k">0 bp</span>
-            <button id="km-use-a" class="btn sm ghost">Use sequence A</button>
-            <label class="file-btn">Load FASTA<input type="file" id="file-k" accept=".fa,.fasta,.fna,.txt,.seq"></label></div>
-          <textarea id="seq-k" spellcheck="false" placeholder="Paste DNA or FASTA…"></textarea>
-        </div>
-        <div class="actions">
-          <div class="opt-row">
-            <label>k <input id="km-k" type="number" min="1" max="31" value="8"></label>
-            <label>Top <input id="km-top" type="number" min="1" max="200" value="15"></label>
-          </div>
-          <button id="km-btn" class="btn primary">Count k-mers</button>
-        </div>
-        <div id="km-error" class="error" hidden></div>
-      </div>
-      <div id="km-results" hidden>
-        <div class="tiles" id="km-tiles"></div>
-        <div class="card">
-          <div class="card-head"><h2 id="km-chart-title">Most frequent k-mers</h2></div>
-          <div id="km-chart" class="chart"></div>
-        </div>
-      </div>
-    </section>
 
-    <!-- ============================================================ OPS -->
-    <section id="tab-ops" class="panel" role="tabpanel" hidden>
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>Sequence operations</h2>
-            <p class="hint">The same script runs on the array and the doubly linked list. Each operation is timed separately on each structure. On short sequences every operation takes nanoseconds, so use “Random 100,000 bp” to see the structural difference.</p>
+          <div class="card">
+            <div class="card-title">
+              <h3>Alignment viewer</h3>
+              <div class="legend">
+                <span class="key"><i class="sw sw-match"></i>Match</span>
+                <span class="key"><i class="sw sw-mis"></i>Mismatch</span>
+                <span class="key"><i class="sw sw-gap"></i>Gap</span>
+              </div>
+            </div>
+            <div class="viewer-bar">
+              <div class="toolbar-group">
+                <button class="btn icon" id="pg-first" aria-label="First page">«</button>
+                <button class="btn icon" id="pg-prev" aria-label="Previous page">‹</button>
+                <span id="pg-info" class="pg-info"></span>
+                <button class="btn icon" id="pg-next" aria-label="Next page">›</button>
+                <button class="btn icon" id="pg-last" aria-label="Last page">»</button>
+              </div>
+              <div class="toolbar-group">
+                <label class="field-inline"><span>Go to column</span><input id="pg-jump" type="number" min="1" value="1"></label>
+                <button class="btn" id="pg-prevdiff">‹ Prev difference</button>
+                <button class="btn" id="pg-diff">Next difference ›</button>
+              </div>
+            </div>
+            <pre id="viewer" class="viewer" tabindex="0" aria-label="Alignment viewer"></pre>
           </div>
         </div>
-        <div class="ops-grid">
-          <div class="seq-box">
-            <div class="seq-label"><span>Starting sequence</span><span class="count" id="count-o">0 bp</span>
-              <button id="ops-random" class="btn sm ghost">Random 100,000 bp</button></div>
-            <textarea id="seq-o" spellcheck="false">ACGTTGCAACGTGATTACAGATTACA</textarea>
-          </div>
-          <div class="seq-box">
-            <div class="seq-label"><span>Script</span><span class="count">one operation per line</span></div>
-            <textarea id="ops-script" spellcheck="false">insert 4 GGG
-erase 0 2
-find GATTACA
-findall ACG
-at 10
-set 0 T
-at 0
-insert 0 TTTT
-erase 5 3</textarea>
-          </div>
-        </div>
-        <p class="hint mono-hint">insert POS FRAGMENT · erase POS LEN · find PATTERN [FROM] · findall PATTERN · at POS · set POS BASE · # comment</p>
-        <div class="actions">
-          <span></span>
-          <button id="ops-btn" class="btn primary">Run on both structures</button>
-        </div>
-        <div id="ops-error" class="error" hidden></div>
-      </div>
-      <div id="ops-results" hidden>
-        <div class="tiles" id="ops-tiles"></div>
-        <div class="card">
-          <div class="card-head"><h2>Step by step</h2></div>
-          <div class="table-wrap"><table id="ops-table" class="data"></table></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Final sequence</h2><span class="count" id="ops-final-note"></span></div>
-          <pre id="ops-preview" class="viewer small"></pre>
-        </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- ============================================================ PERF -->
-    <section id="tab-perf" class="panel" role="tabpanel" hidden>
-      <div class="card">
-        <div class="card-head">
+      <!-- ======================================================== KMERS -->
+      <section id="tab-kmers" class="page" aria-labelledby="h-kmers" hidden>
+        <header class="page-head">
           <div>
-            <h2>Array vs linked list</h2>
-            <p class="hint">Runs the C++ benchmark suite. Quick: n = 1,000 and 10,000 (about 1 s). Full: adds n = 100,000 (a few seconds).</p>
+            <h1 id="h-kmers">Frequent k-mers</h1>
+            <p>Counts every subsequence of length k. Each k-mer is packed into a 64-bit integer (2 bits per base) and updated with a rolling window, so indexing takes O(n).</p>
           </div>
-          <div class="btn-row">
-            <button id="bench-quick" class="btn">Run quick</button>
-            <button id="bench-full" class="btn primary">Run full</button>
+        </header>
+
+        <div class="card">
+          <div class="seq-field">
+            <div class="seq-head">
+              <span class="seq-title">Sequence</span>
+              <span class="seq-meta" id="meta-k"></span>
+              <button class="link-btn" id="km-example" type="button">Example with repeats</button>
+              <button class="link-btn" id="km-use-a" type="button">Use sequence A</button>
+              <label class="link-btn">Upload<input type="file" id="file-k" accept=".fa,.fasta,.fna,.txt,.seq"></label>
+            </div>
+            <textarea id="seq-k" spellcheck="false" autocomplete="off" placeholder="Paste a DNA sequence or FASTA, or use sequence A from the Alignment page"></textarea>
+            <div class="seq-error" id="err-k" hidden></div>
+          </div>
+          <div class="card-foot">
+            <div class="params">
+              <label class="field compact"><span>k (1–31)</span><input id="km-k" type="number" min="1" max="31" value="8"></label>
+              <label class="field compact"><span>Show top</span><input id="km-top" type="number" min="1" max="200" value="20"></label>
+            </div>
+            <button class="btn primary lg" id="km-btn" data-primary><span class="btn-label">Count k-mers</span><kbd>⌘↵</kbd></button>
           </div>
         </div>
-        <div id="bench-error" class="error" hidden></div>
-        <div id="bench-empty" class="empty">Run the benchmark to see measured timings and memory for both structures.</div>
+
+        <div id="km-empty" class="empty">
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M10 40V22M20 40V10M30 40V26M40 40V32"/></svg>
+          <h3>No k-mer counts yet</h3>
+          <p>Paste a sequence or use sequence A, then select <strong>Count k-mers</strong>.</p>
+        </div>
+
+        <div id="km-results" hidden>
+          <div class="result-head">
+            <div><h2>Results</h2><p class="muted" id="km-summary"></p></div>
+            <button class="btn" id="km-dl">Download CSV</button>
+          </div>
+          <div class="kpis" id="km-kpis"></div>
+          <div class="grid-2 wide-left">
+            <div class="card">
+              <div class="card-title"><h3 id="km-chart-title">Most frequent k-mers</h3></div>
+              <div id="km-chart" class="chart"></div>
+            </div>
+            <div class="card">
+              <div class="card-title"><h3>Table</h3></div>
+              <div class="table-wrap tall"><table id="km-table" class="data"></table></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================================================== OPS -->
+      <section id="tab-ops" class="page" aria-labelledby="h-ops" hidden>
+        <header class="page-head">
+          <div>
+            <h1 id="h-ops">Sequence operations</h1>
+            <p>Run the same edits and searches on the dynamic array and the doubly linked list, and compare each result and its timing.</p>
+          </div>
+        </header>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="seq-field">
+              <div class="seq-head">
+                <span class="seq-title">Starting sequence</span>
+                <span class="seq-meta" id="meta-o"></span>
+                <button class="link-btn" id="ops-short" type="button">Short example</button>
+                <button class="link-btn" id="ops-random" type="button">Random 100,000 bp</button>
+              </div>
+              <textarea id="seq-o" class="short" spellcheck="false" autocomplete="off"></textarea>
+              <div class="seq-error" id="err-o" hidden></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="seq-field">
+              <div class="seq-head">
+                <span class="seq-title">Operations</span>
+                <span class="seq-meta">one per line</span>
+              </div>
+              <textarea id="ops-script" class="short mono" spellcheck="false" autocomplete="off"></textarea>
+            </div>
+            <div class="chips" aria-label="Insert an operation">
+              <span class="muted small">Add:</span>
+              <button class="chip" data-tpl="insert 0 ACGT">insert</button>
+              <button class="chip" data-tpl="erase 0 4">erase</button>
+              <button class="chip" data-tpl="find GATTACA">find</button>
+              <button class="chip" data-tpl="findall ACG">findall</button>
+              <button class="chip" data-tpl="at 0">at</button>
+              <button class="chip" data-tpl="set 0 G">set</button>
+            </div>
+          </div>
+        </div>
+        <div class="run-row">
+          <p class="muted small">Syntax: <code>insert POS FRAGMENT</code> · <code>erase POS LEN</code> · <code>find PATTERN [FROM]</code> · <code>findall PATTERN</code> · <code>at POS</code> · <code>set POS BASE</code> · <code># comment</code></p>
+          <button class="btn primary lg" id="ops-btn" data-primary><span class="btn-label">Run on both structures</span><kbd>⌘↵</kbd></button>
+        </div>
+
+        <div id="ops-empty" class="empty">
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 12h6M20 12h20M8 24h18M32 24h8M8 36h10M24 36h16"/></svg>
+          <h3>No operations run yet</h3>
+          <p>Edit the script, or try <strong>Random 100,000 bp</strong> to see the structural difference.</p>
+        </div>
+
+        <div id="ops-results" hidden>
+          <div class="result-head"><div><h2>Results</h2><p class="muted" id="ops-summary"></p></div></div>
+          <div class="kpis" id="ops-kpis"></div>
+          <div class="card">
+            <div class="card-title"><h3>Step by step</h3></div>
+            <div class="table-wrap"><table id="ops-table" class="data"></table></div>
+          </div>
+          <div class="card">
+            <div class="card-title"><h3>Final sequence</h3><span class="muted small" id="ops-final-note"></span></div>
+            <pre id="ops-preview" class="viewer wrap"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================================================== PERF -->
+      <section id="tab-perf" class="page" aria-labelledby="h-perf" hidden>
+        <header class="page-head">
+          <div>
+            <h1 id="h-perf">Performance analysis</h1>
+            <p>Benchmarks the array against the linked list, measures memory, and times long alignments. Every value is measured live by the C++ engine.</p>
+          </div>
+          <div class="toolbar-group">
+            <button class="btn" id="bench-quick">Quick run <span class="muted">~1 s</span></button>
+            <button class="btn primary" id="bench-full" data-primary><span class="btn-label">Full run</span> <span class="btn-sub">n up to 100,000</span></button>
+          </div>
+        </header>
+
+        <div id="bench-empty" class="empty">
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 38l10-12 8 6 14-18"/><path d="M8 8v30h32"/></svg>
+          <h3>No benchmark results yet</h3>
+          <p>Run a benchmark. <strong>Full run</strong> includes sequences of 100,000 bases and takes a few seconds.</p>
+        </div>
+
         <div id="bench-results" hidden>
-          <div class="legend" aria-label="Legend">
-            <span class="key"><i class="dot s1"></i>Array</span>
-            <span class="key"><i class="dot s2"></i>Linked list</span>
-            <span class="hint">Both axes are logarithmic. Hover a chart for exact values.</span>
+          <div class="result-head">
+            <div><h2>Key findings</h2><p class="muted" id="bench-summary"></p></div>
+            <button class="btn" id="bench-dl">Download CSV</button>
           </div>
-          <div class="multiples" id="bench-charts"></div>
+          <div class="findings" id="findings"></div>
+
+          <div class="card">
+            <div class="card-title">
+              <div><h3>Array vs linked list</h3><p class="muted small">Both axes are logarithmic. Hover a chart for exact values.</p></div>
+              <div class="legend">
+                <span class="key"><i class="dot s1"></i>Array</span>
+                <span class="key"><i class="dot s2"></i>Linked list</span>
+              </div>
+            </div>
+            <div class="multiples" id="bench-charts"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><h3>Timings</h3></div>
+            <div class="table-wrap"><table id="t-struct" class="data"></table></div>
+          </div>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title"><div><h3>Memory per structure</h3><p class="muted small" id="node-note"></p></div></div>
+              <div class="table-wrap"><table id="t-mem" class="data"></table></div>
+            </div>
+            <div class="card">
+              <div class="card-title"><div><h3>Alignment table memory</h3><p class="muted small">n = m. The full table grows as n², the band as n·w.</p></div></div>
+              <div class="table-wrap"><table id="t-alnmem" class="data"></table></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title"><div><h3>Adaptive banded alignment</h3><p class="muted small">The exact O(n·m) score is checked for n ≤ 20,000.</p></div></div>
+            <div class="table-wrap"><table id="t-aln" class="data"></table></div>
+          </div>
         </div>
-      </div>
-      <div id="bench-tables" hidden>
-        <div class="card">
-          <div class="card-head"><h2>Timings</h2></div>
-          <div class="table-wrap"><table id="t-struct" class="data"></table></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><div><h2>Memory per structure</h2><p class="hint" id="node-note"></p></div></div>
-          <div class="table-wrap"><table id="t-mem" class="data"></table></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><div><h2>Alignment table memory (n = m)</h2><p class="hint">The full dynamic-programming table grows as n², while the banded table grows as n·w.</p></div></div>
-          <div class="table-wrap"><table id="t-alnmem" class="data"></table></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Adaptive banded alignment</h2></div>
-          <div class="table-wrap"><table id="t-aln" class="data"></table></div>
-        </div>
-      </div>
-    </section>
-  </main>
+      </section>
+    </main>
+  </div>
 
   <div id="tooltip" class="tooltip" role="status" hidden></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
   <script src="app.js"></script>
 </body>
 </html>

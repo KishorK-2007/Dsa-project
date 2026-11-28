@@ -1,10 +1,22 @@
 'use strict';
 
+/* =====================================================================
+   DNA Sequence Aligner - front end. All computation is done by the C++
+   engine through the local server (ui/server.py).
+   ===================================================================== */
+
+// ------------------------------------------------------------------ guard
+if (location.protocol === 'file:') {
+  document.getElementById('file-guard').hidden = false;
+  throw new Error('Open the app through ./start.sh, not as a file.');
+}
+
 // ------------------------------------------------------------------ helpers
 const $ = (id) => document.getElementById(id);
-const p3 = (v) => String(Number(v.toPrecision(3)));
+const p3 = (v) => String(Number(Number(v).toPrecision(3)));
 const fmtInt = (n) => Number(n).toLocaleString('en-US');
 const fmtPct = (v, d = 2) => (v * 100).toFixed(d) + '%';
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function fmtBytes(b) {
   const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
@@ -13,7 +25,7 @@ function fmtBytes(b) {
   return (i === 0 ? Math.round(b) : p3(b)) + ' ' + u[i];
 }
 function fmtMs(ms) {
-  if (!(ms > 0)) return '0';
+  if (!(ms > 0)) return '< 1 ns';
   if (ms < 1e-3) return p3(ms * 1e6) + ' ns';
   if (ms < 1) return p3(ms * 1e3) + ' µs';
   if (ms < 1000) return p3(ms) + ' ms';
@@ -24,68 +36,130 @@ function fmtCompact(n) {
   if (n >= 1e3) return p3(n / 1e3) + 'K';
   return String(n);
 }
-function cleanSeq(text) {
-  return text.split(/\r?\n/).filter((l) => !/^[>;]/.test(l)).join('').replace(/\s+/g, '');
-}
-function bindCount(textarea, label) {
-  const update = () => { label.textContent = fmtInt(cleanSeq(textarea.value).length) + ' bp'; };
-  textarea.addEventListener('input', update);
-  update();
-  return update;
-}
-function bindFile(input, textarea, update) {
-  input.addEventListener('change', () => {
-    const f = input.files[0];
-    if (!f) return;
-    const r = new FileReader();
-    r.onload = () => { textarea.value = r.result; update(); };
-    r.readAsText(f);
-    input.value = '';
-  });
-}
-function randomDna(n) {
-  const a = 'ACGT', out = new Array(n);
-  for (let i = 0; i < n; i++) out[i] = a[(Math.random() * 4) | 0];
-  return out.join('');
+const ratio = (a, b) => (b > 0 ? a / b : 0);
+const fmtRatio = (v) => (v >= 1000 ? fmtInt(Math.round(v)) : p3(v)) + '×';
+
+function analyzeSeq(text) {
+  const lines = text.split(/\r?\n/);
+  const fasta = lines.some((l) => /^[>;]/.test(l));
+  const seq = lines.filter((l) => !/^[>;]/.test(l)).join('').replace(/\s+/g, '');
+  const bad = new Set();
+  for (let i = 0; i < seq.length && bad.size < 6; i++) if (!'ACGTNacgtn'.includes(seq[i])) bad.add(seq[i]);
+  return { length: seq.length, fasta, invalid: [...bad] };
 }
 
+function download(name, content, type = 'text/plain') {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: name });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const csvCell = (v) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+const toCsv = (rows) => rows.map((r) => r.map(csvCell).join(',')).join('\n') + '\n';
+
+// ------------------------------------------------------------------ toasts
+function toast(message, type = 'info', title = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.innerHTML = `<div>${title ? `<strong>${esc(title)}</strong>` : ''}${esc(message)}</div>`;
+  $('toasts').appendChild(el);
+  setTimeout(() => el.remove(), type === 'error' ? 8000 : 3500);
+}
+
+// ------------------------------------------------------------------ API
 async function api(path, body) {
-  const res = await fetch(path, body === undefined ? {} : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch(path, body === undefined ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+  } catch {
+    setEngine(false, 'Server not running');
+    throw new Error('Cannot reach the local server. Start the app with ./start.sh and reload this page.');
+  }
   let data;
-  try { data = await res.json(); } catch { throw new Error(`server returned ${res.status}`); }
-  if (!res.ok || data.error) throw new Error(data.error || `server returned ${res.status}`);
+  try { data = await res.json(); } catch { throw new Error(`The server returned an unexpected response (${res.status}).`); }
+  if (!res.ok || data.error) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
 
-async function busy(btn, label, errBox, fn) {
-  const old = btn.textContent;
+// Runs fn with the button in a loading state and an elapsed-time counter.
+async function runBusy(btn, label, fn) {
+  if (btn.classList.contains('loading')) return;
+  const html = btn.innerHTML, t0 = performance.now();
+  btn.classList.add('loading');
   btn.disabled = true;
-  btn.textContent = label;
-  errBox.hidden = true;
+  const tick = () => {
+    const s = (performance.now() - t0) / 1000;
+    btn.innerHTML = `<span class="spinner"></span>${label}${s >= 0.5 ? ` ${s.toFixed(1)} s` : ''}`;
+  };
+  tick();
+  const timer = setInterval(tick, 100);
   try { await fn(); }
-  catch (e) { errBox.textContent = e.message; errBox.hidden = false; }
-  finally { btn.disabled = false; btn.textContent = old; }
+  catch (e) { toast(e.message, 'error', 'Something went wrong'); }
+  finally { clearInterval(timer); btn.classList.remove('loading'); btn.disabled = false; btn.innerHTML = html; }
 }
 
-function tiles(el, items) {
-  el.innerHTML = items.map((t) => `
-    <div class="tile">
-      <div class="label">${t.label}</div>
-      <div class="value">${t.value}</div>
-      ${t.note ? `<div class="note">${t.note}</div>` : ''}
-    </div>`).join('');
+// ------------------------------------------------------------------ engine status
+function setEngine(ok, text) {
+  const e = $('engine');
+  e.classList.toggle('ok', ok);
+  e.classList.toggle('bad', !ok);
+  e.querySelector('.engine-text').textContent = text;
 }
-
-function table(el, head, rows) {
-  el.innerHTML = '<thead><tr>' + head.map((h) => `<th class="${h.l ? 'l' : ''}">${h.t ?? h}</th>`).join('') +
-    '</tr></thead><tbody>' + rows.map((r) => '<tr>' + r.map((c) =>
-      typeof c === 'object' && c !== null ? `<td class="${c.cls || ''}">${c.v}</td>` : `<td>${c}</td>`).join('') +
-    '</tr>').join('') + '</tbody>';
+async function checkHealth() {
+  try {
+    const r = await fetch('/api/health');
+    const d = await r.json();
+    if (d.engine) setEngine(true, 'C++ engine ready');
+    else { setEngine(false, 'Engine not built'); toast(d.message || 'The C++ engine is not built.', 'error', 'Engine unavailable'); }
+  } catch {
+    setEngine(false, 'Server not running');
+    setTimeout(checkHealth, 4000);
+  }
 }
+checkHealth();
 
-// tooltip
+// ------------------------------------------------------------------ theme
+(() => {
+  const sel = $('theme');
+  let saved = 'system';
+  try { saved = localStorage.getItem('theme') || 'system'; } catch {}
+  sel.value = saved;
+  sel.addEventListener('change', () => {
+    const v = sel.value;
+    if (v === 'system') delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = v;
+    try { localStorage.setItem('theme', v); } catch {}
+  });
+})();
+
+// ------------------------------------------------------------------ navigation
+const PAGES = ['align', 'kmers', 'ops', 'perf'];
+function selectPage(name) {
+  if (!PAGES.includes(name)) name = 'align';
+  document.querySelectorAll('.nav-item').forEach((b) => {
+    if (b.dataset.tab === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('.page').forEach((p) => { p.hidden = p.id !== 'tab-' + name; });
+  history.replaceState(null, '', '#' + name);
+  requestAnimationFrame(() => chartRenderers.forEach((fn, el) => { if (el.offsetWidth) fn(); }));
+}
+document.querySelectorAll('.nav-item').forEach((b) => b.addEventListener('click', () => selectPage(b.dataset.tab)));
+
+// Ctrl/Cmd + Enter runs the visible page's primary action.
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    const page = document.querySelector('.page:not([hidden])');
+    const btn = page && page.querySelector('[data-primary]');
+    if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
+  }
+});
+if (!/Mac|iPhone|iPad/.test(navigator.platform)) document.querySelectorAll('kbd').forEach((k) => { k.textContent = 'Ctrl+↵'; });
+
+// ------------------------------------------------------------------ tooltip + charts
 const tip = $('tooltip');
 function showTip(html, x, y) {
   tip.innerHTML = html;
@@ -99,7 +173,6 @@ function showTip(html, x, y) {
 }
 const hideTip = () => { tip.hidden = true; };
 
-// re-render charts when their container resizes
 const chartRenderers = new Map();
 const ro = new ResizeObserver((entries) => {
   for (const e of entries) {
@@ -113,62 +186,144 @@ function mountChart(el, render) {
   render();
 }
 
-// ------------------------------------------------------------------ tabs + engine
-document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => selectTab(t.dataset.tab)));
-function selectTab(name) {
-  document.querySelectorAll('.tab').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === name)));
-  document.querySelectorAll('.panel').forEach((p) => { p.hidden = p.id !== 'tab-' + name; });
-  history.replaceState(null, '', '#' + name);
-  chartRenderers.forEach((fn, el) => { if (el.offsetWidth) fn(); });
+function kpis(el, items) {
+  el.innerHTML = items.map((t) => `
+    <div class="kpi">
+      <div class="label">${t.label}</div>
+      <div class="value">${t.value}</div>
+      ${t.note ? `<div class="note">${t.note}</div>` : ''}
+    </div>`).join('');
 }
-if (/^#(align|kmers|ops|perf)$/.test(location.hash)) selectTab(location.hash.slice(1));
 
-api('/api/health').then((d) => {
-  const e = $('engine');
-  e.textContent = d.binary ? 'C++ engine ready' : 'engine not built — run make';
-  e.classList.add(d.binary ? 'ok' : 'bad');
-}).catch(() => { $('engine').textContent = 'server unreachable'; $('engine').classList.add('bad'); });
+function table(el, head, rows) {
+  el.innerHTML = '<thead><tr>' + head.map((h) => `<th class="${h.l ? 'l' : ''}">${h.t ?? h}</th>`).join('') +
+    '</tr></thead><tbody>' + rows.map((r) => '<tr>' + r.map((c) =>
+      c !== null && typeof c === 'object' ? `<td class="${c.cls || ''}">${c.v}</td>` : `<td>${c}</td>`).join('') +
+    '</tr>').join('') + '</tbody>';
+}
 
-// ================================================================== ALIGN
-const updA = bindCount($('seq-a'), $('count-a'));
-const updB = bindCount($('seq-b'), $('count-b'));
-bindFile($('file-a'), $('seq-a'), updA);
-bindFile($('file-b'), $('seq-b'), updB);
-
-$('gen-btn').addEventListener('click', (ev) => busy(ev.target, 'Generating…', $('align-error'), async () => {
-  const d = await api('/api/generate', {
-    n: Number($('gen-n').value), rate: Number($('gen-rate').value) / 100, seed: Number($('gen-seed').value),
+// ------------------------------------------------------------------ sequence inputs
+function bindSeqInput(textarea, meta, err, fileInput) {
+  const update = () => {
+    const a = analyzeSeq(textarea.value);
+    meta.innerHTML = a.length ? `${fmtInt(a.length)} bp${a.fasta ? ' · FASTA' : ''}` : '';
+    const bad = a.invalid.length > 0;
+    textarea.classList.toggle('invalid', bad);
+    err.hidden = !bad;
+    if (bad) err.textContent = `Invalid characters: ${a.invalid.map((c) => JSON.stringify(c)).join(' ')}. Only A, C, G, T and N are allowed.`;
+    return a;
+  };
+  const load = (file) => {
+    if (!file) return;
+    if (file.size > 12 * 1024 * 1024) { toast('Files up to 12 MB are supported.', 'error', 'File too large'); return; }
+    const r = new FileReader();
+    r.onload = () => { textarea.value = r.result; update(); toast(`Loaded ${file.name}`, 'success'); };
+    r.readAsText(file);
+  };
+  textarea.addEventListener('input', update);
+  if (fileInput) fileInput.addEventListener('change', () => { load(fileInput.files[0]); fileInput.value = ''; });
+  textarea.addEventListener('dragover', (e) => { e.preventDefault(); textarea.classList.add('drag'); });
+  textarea.addEventListener('dragleave', () => textarea.classList.remove('drag'));
+  textarea.addEventListener('drop', (e) => {
+    e.preventDefault();
+    textarea.classList.remove('drag');
+    load(e.dataTransfer.files[0]);
   });
+  update();
+  return update;
+}
+function requireValid(analysis, name) {
+  if (!analysis.length) throw new Error(`${name} is empty.`);
+  if (analysis.invalid.length) throw new Error(`${name} contains invalid characters.`);
+}
+
+/* =====================================================================
+   ALIGNMENT
+   ===================================================================== */
+const updA = bindSeqInput($('seq-a'), $('meta-a'), $('err-a'), $('file-a'));
+const updB = bindSeqInput($('seq-b'), $('meta-b'), $('err-b'), $('file-b'));
+const DEMO_A = 'GATTACAGATTACACCGTAGGCTAACGTTAGC';
+const DEMO_B = 'GATTCAGATTACAACCGTAGCTAACGTTTAGC';
+$('seq-a').value = DEMO_A; $('seq-b').value = DEMO_B; updA(); updB();
+
+async function generatePair(n, rate, seed) {
+  const d = await api('/api/generate', { n, rate, seed });
   $('seq-a').value = d.a; $('seq-b').value = d.b;
   updA(); updB();
-}));
+  toast(`Generated ${fmtInt(d.a.length)} bp and ${fmtInt(d.b.length)} bp sequences.`, 'success');
+}
+
+$('sample').addEventListener('change', async (e) => {
+  const v = e.target.value;
+  e.target.value = '';
+  if (!v) return;
+  if (v === 'demo') { $('seq-a').value = DEMO_A; $('seq-b').value = DEMO_B; updA(); updB(); return; }
+  const [n, rate] = v.split(':').map(Number);
+  e.target.disabled = true;
+  try { await generatePair(n, rate, 42); } catch (err) { toast(err.message, 'error', 'Could not load sample'); }
+  finally { e.target.disabled = false; }
+});
+$('gen-toggle').addEventListener('click', () => {
+  const p = $('gen-panel');
+  p.hidden = !p.hidden;
+  $('gen-toggle').setAttribute('aria-expanded', String(!p.hidden));
+});
+$('gen-btn').addEventListener('click', (e) => runBusy(e.currentTarget, 'Generating…', () =>
+  generatePair(Number($('gen-n').value), Number($('gen-rate').value) / 100, Number($('gen-seed').value))));
+$('swap-btn').addEventListener('click', () => {
+  [$('seq-a').value, $('seq-b').value] = [$('seq-b').value, $('seq-a').value];
+  updA(); updB();
+});
+$('clear-btn').addEventListener('click', () => { $('seq-a').value = ''; $('seq-b').value = ''; updA(); updB(); $('seq-a').focus(); });
 
 const COLS = 60, ROWS_PER_PAGE = 20, PAGE_COLS = COLS * ROWS_PER_PAGE;
-const view = { A: '', B: '', rowStartA: [], rowStartB: [], page: 0, hl: -1, bins: [] };
+const view = { A: '', B: '', rowStartA: [], rowStartB: [], page: 0, hl: -1, bins: [], result: null };
 
-$('align-btn').addEventListener('click', (ev) => busy(ev.target, 'Aligning…', $('align-error'), async () => {
+$('align-btn').addEventListener('click', (e) => runBusy(e.currentTarget, 'Aligning…', async () => {
+  requireValid(updA(), 'Sequence A');
+  requireValid(updB(), 'Sequence B');
   const r = await api('/api/align', {
     a: $('seq-a').value, b: $('seq-b').value,
     band: Number($('opt-band').value), maxBand: Number($('opt-maxband').value), k: Number($('opt-k').value),
   });
   showAlignment(r);
+  $('align-results').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }));
 
 function showAlignment(r) {
+  view.result = r;
+  $('align-empty').hidden = true;
   $('align-results').hidden = false;
-  tiles($('align-tiles'), [
-    { label: 'Identity', value: fmtPct(r.identity), note: 'matching columns / alignment length' },
-    { label: 'Score', value: fmtInt(r.score), note: 'match +1 · mismatch −1 · gap −2' },
-    { label: 'Alignment length', value: fmtInt(r.length), note: `${fmtInt(r.n)} × ${fmtInt(r.m)} bp` },
-    { label: 'Matches', value: fmtInt(r.matches) },
-    { label: 'Mismatches', value: fmtInt(r.mismatches) },
-    { label: 'Gaps', value: fmtInt(r.gaps) },
-    { label: 'Band half-width', value: fmtInt(r.band),
-      note: r.proven ? '<span class="badge good">✓ proven optimal</span>' : '<span class="badge warn">! optimality not proven</span>' },
-    { label: 'Time', value: fmtMs(r.ms), note: fmtInt(r.cells) + ' DP cells' },
-    { label: 'Traceback memory', value: fmtBytes(r.tracebackBytes) },
-    { label: `${r.k}-mer Jaccard`, value: r.jaccard.toFixed(3), note: 'alignment-free similarity' },
+  $('align-summary').textContent = `${fmtInt(r.n)} bp × ${fmtInt(r.m)} bp aligned in ${fmtMs(r.ms)}`;
+
+  kpis($('align-kpis'), [
+    { label: 'Identity', value: fmtPct(r.identity), note: 'Matching columns ÷ alignment length' },
+    { label: 'Alignment score', value: fmtInt(r.score), note: 'Match +1 · mismatch −1 · gap −2' },
+    { label: 'Alignment length', value: fmtInt(r.length), note: 'Columns, including gaps' },
+    { label: 'Optimality', value: r.proven ? '<span class="badge good">✓ Proven</span>' : '<span class="badge warn">Not proven</span>',
+      note: r.proven ? `No better alignment exists outside band ${fmtInt(r.band)}` : `Band reached its cap (${fmtInt(r.band)})` },
   ]);
+
+  const total = r.length || 1;
+  const parts = [
+    { name: 'Matches', n: r.matches, color: 'var(--series-1)' },
+    { name: 'Mismatches', n: r.mismatches, color: 'var(--mis)' },
+    { name: 'Gaps', n: r.gaps, color: 'var(--gap-fill)' },
+  ];
+  $('composition').innerHTML =
+    `<div class="comp-bar" role="img" aria-label="Matches ${fmtPct(r.matches / total)}, mismatches ${fmtPct(r.mismatches / total)}, gaps ${fmtPct(r.gaps / total)}">` +
+    parts.filter((p) => p.n > 0).map((p) => `<span style="flex:${p.n} 0 0;background:${p.color}" title="${p.name}: ${fmtInt(p.n)}"></span>`).join('') +
+    '</div><div class="comp-legend">' +
+    parts.map((p) => `<i class="dot" style="background:${p.color}"></i><span>${p.name}</span><span class="num">${fmtInt(p.n)}</span><span class="pct">${fmtPct(p.n / total)}</span>`).join('') +
+    '</div>';
+
+  const rows = [
+    ['Sequence A', `${fmtInt(r.n)} bp`], ['Sequence B', `${fmtInt(r.m)} bp`],
+    ['Run time', fmtMs(r.ms)], ['Final band half-width', fmtInt(r.band)],
+    ['DP cells computed', fmtInt(r.cells)], ['Traceback memory', fmtBytes(r.tracebackBytes)],
+    [`${r.k}-mer Jaccard similarity`, r.jaccard.toFixed(3)],
+  ];
+  $('align-details').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 
   view.A = r.alignedA; view.B = r.alignedB; view.page = 0; view.hl = -1;
   const L = view.A.length;
@@ -217,7 +372,7 @@ function renderPage() {
     for (let c = s; c < e; c++) {
       const a = A[c], b = B[c];
       let cls = a === '-' || b === '-' ? 'g' : a !== b ? 'x' : '';
-      mid += cls === 'g' ? ' ' : cls === 'x' ? '.' : '|';
+      mid += cls === 'g' ? ' ' : cls === 'x' ? '·' : '|';
       if (c === view.hl) cls = (cls + ' hl').trim();
       if (cls !== cur) { flush(); cur = cls; }
       runA += a; runB += b;
@@ -230,9 +385,9 @@ function renderPage() {
       `<span class="num">B ${pad(startB + 1)} </span>${sb}<span class="num"> ${endB}</span></div>`;
   }
   $('viewer').innerHTML = html;
-  $('pg-info').textContent = `columns ${fmtInt(first + 1)}–${fmtInt(last)} of ${fmtInt(L)}`;
-  $('pg-prev').disabled = view.page === 0;
-  $('pg-next').disabled = view.page >= pages - 1;
+  $('pg-info').textContent = `Columns ${fmtInt(first + 1)}–${fmtInt(last)} of ${fmtInt(L)} · page ${view.page + 1} / ${pages}`;
+  $('pg-first').disabled = $('pg-prev').disabled = view.page === 0;
+  $('pg-last').disabled = $('pg-next').disabled = view.page >= pages - 1;
   if (chartRenderers.has($('overview'))) renderOverview();
 }
 
@@ -244,29 +399,39 @@ function jumpTo(col) {
   view.page = Math.floor(col / PAGE_COLS);
   renderPage();
   const blk = $('viewer').querySelector(`[data-row="${Math.floor(col / COLS)}"]`);
-  if (blk) $('viewer').scrollTop = blk.offsetTop - $('viewer').offsetTop - 12;
+  if (blk) $('viewer').scrollTop = blk.offsetTop - $('viewer').offsetTop - 14;
   $('pg-jump').value = col + 1;
 }
-$('pg-prev').addEventListener('click', () => { view.page--; view.hl = -1; renderPage(); $('viewer').scrollTop = 0; });
-$('pg-next').addEventListener('click', () => { view.page++; view.hl = -1; renderPage(); $('viewer').scrollTop = 0; });
+const goPage = (p) => { view.page = p; view.hl = -1; renderPage(); $('viewer').scrollTop = 0; };
+$('pg-first').addEventListener('click', () => goPage(0));
+$('pg-prev').addEventListener('click', () => goPage(view.page - 1));
+$('pg-next').addEventListener('click', () => goPage(view.page + 1));
+$('pg-last').addEventListener('click', () => goPage(Infinity));
 $('pg-jump').addEventListener('change', () => jumpTo(Number($('pg-jump').value) - 1));
 $('pg-diff').addEventListener('click', () => {
   const A = view.A, B = view.B;
   let c = view.hl >= 0 ? view.hl + 1 : view.page * PAGE_COLS;
   while (c < A.length && A[c] === B[c]) c++;
-  if (c < A.length) jumpTo(c);
+  if (c < A.length) jumpTo(c); else toast('No more differences after this point.');
+});
+$('pg-prevdiff').addEventListener('click', () => {
+  const A = view.A, B = view.B;
+  let c = view.hl >= 0 ? view.hl - 1 : view.page * PAGE_COLS - 1;
+  while (c >= 0 && A[c] === B[c]) c--;
+  if (c >= 0) jumpTo(c); else toast('No differences before this point.');
 });
 
 function renderOverview() {
   const el = $('overview'), bins = view.bins, L = view.A.length;
-  const W = el.clientWidth || 600, H = 150, m = { l: 44, r: 12, t: 10, b: 26 };
+  if (!L) return;
+  const W = el.clientWidth || 600, H = 170, m = { l: 44, r: 12, t: 10, b: 26 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const maxF = Math.max(0.01, ...bins.map((b) => b.frac));
   const step = maxF <= 0.05 ? 0.01 : maxF <= 0.1 ? 0.02 : maxF <= 0.25 ? 0.05 : maxF <= 0.5 ? 0.1 : 0.25;
-  const yMax = Math.ceil(maxF / step) * step;
+  const yMax = Math.ceil(maxF / step - 1e-9) * step;
   const x = (c) => m.l + (c / L) * iw, y = (f) => m.t + ih - (f / yMax) * ih;
-  const pts = bins.map((b) => [x((b.s + b.e) / 2), y(b.frac)]);
-  if (pts.length === 1) pts.unshift([x(0), pts[0][1]]), pts.push([x(L), pts[1][1]]);
+  let pts = bins.map((b) => [x((b.s + b.e) / 2), y(b.frac)]);
+  if (pts.length === 1) pts = [[x(0), pts[0][1]], [x(L), pts[0][1]]];
   const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join('');
   const area = line + `L${pts[pts.length - 1][0].toFixed(1)},${y(0)}L${pts[0][0].toFixed(1)},${y(0)}Z`;
   let grid = '';
@@ -275,10 +440,10 @@ function renderOverview() {
       `<text x="${m.l - 6}" y="${y(v) + 3.5}" text-anchor="end">${Math.round(v * 100)}%</text>`;
   }
   let xt = '';
-  const nt = Math.max(2, Math.min(6, Math.floor(iw / 90)));
+  const nt = Math.max(2, Math.min(6, Math.floor(iw / 100)));
   for (let i = 0; i <= nt; i++) {
     const c = Math.round((L * i) / nt);
-    xt += `<text x="${x(c)}" y="${H - 8}" text-anchor="${i === 0 ? 'start' : i === nt ? 'end' : 'middle'}">${fmtCompact(c)}</text>`;
+    xt += `<text x="${x(c)}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === nt ? 'end' : 'middle'}">${fmtCompact(c)}</text>`;
   }
   const ws = view.page * PAGE_COLS, we = Math.min(L, ws + PAGE_COLS);
   el.innerHTML = `<svg height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Divergence along the alignment">
@@ -287,11 +452,11 @@ function renderOverview() {
     <path d="${area}" fill="var(--series-1)" opacity="0.12"/>
     <path d="${line}" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
     <line class="axis" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>
-    <line class="cross" id="ov-cross" y1="${m.t}" y2="${m.t + ih}" visibility="hidden"/>
-    <circle id="ov-dot" r="4" fill="var(--series-1)" stroke="var(--surface)" stroke-width="2" visibility="hidden"/>
-    <rect id="ov-hit" x="${m.l}" y="0" width="${iw}" height="${H}" fill="transparent" style="cursor:pointer"/>
+    <line class="cross" y1="${m.t}" y2="${m.t + ih}" visibility="hidden"/>
+    <circle class="hdot" r="4" fill="var(--series-1)" stroke="var(--surface)" stroke-width="2" visibility="hidden"/>
+    <rect class="hit" x="${m.l}" y="0" width="${iw}" height="${H}" fill="transparent" style="cursor:pointer"/>
   </svg>`;
-  const hit = el.querySelector('#ov-hit'), cross = el.querySelector('#ov-cross'), dot = el.querySelector('#ov-dot');
+  const hit = el.querySelector('.hit'), cross = el.querySelector('.cross'), dot = el.querySelector('.hdot');
   const binAt = (ev) => {
     const r = hit.getBoundingClientRect();
     const i = Math.min(bins.length - 1, Math.max(0, Math.floor(((ev.clientX - r.left) / r.width) * bins.length)));
@@ -305,7 +470,7 @@ function renderOverview() {
       <div class="t-row">Differing<b>${fmtPct(b.frac, 1)}</b></div>
       <div class="t-row">Mismatches<b>${fmtInt(b.mis)}</b></div>
       <div class="t-row">Gaps<b>${fmtInt(b.gap)}</b></div>
-      <div class="t-foot">Click to view</div>`, ev.clientX, ev.clientY);
+      <div class="t-foot">Click to open in the viewer</div>`, ev.clientX, ev.clientY);
   });
   hit.addEventListener('mouseleave', () => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); hideTip(); });
   hit.addEventListener('click', (ev) => {
@@ -313,47 +478,103 @@ function renderOverview() {
     let c = b.s;
     while (c < b.e && view.A[c] === view.B[c]) c++;
     jumpTo(c < b.e ? c : b.s);
+    $('viewer').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   });
 }
 
-// ================================================================== KMERS
-const updK = bindCount($('seq-k'), $('count-k'));
-bindFile($('file-k'), $('seq-k'), updK);
-$('km-use-a').addEventListener('click', () => { $('seq-k').value = $('seq-a').value; updK(); });
+$('dl-aln').addEventListener('click', () => {
+  const r = view.result;
+  if (!r) return;
+  const A = view.A, B = view.B, w = String(Math.max(view.totalA, view.totalB)).length;
+  const out = [
+    '# DNA Sequence Aligner - global alignment',
+    `# Lengths: ${r.n} x ${r.m}   Score: ${r.score}   Identity: ${fmtPct(r.identity)}`,
+    `# Matches: ${r.matches}   Mismatches: ${r.mismatches}   Gaps: ${r.gaps}   Band: ${r.band} (${r.proven ? 'proven optimal' : 'optimality not proven'})`,
+    '',
+  ];
+  for (let s = 0, row = 0; s < A.length; s += COLS, row++) {
+    const e = Math.min(A.length, s + COLS);
+    let mid = '';
+    for (let c = s; c < e; c++) mid += A[c] === '-' || B[c] === '-' ? ' ' : A[c] === B[c] ? '|' : '.';
+    const endA = view.rowStartA[row + 1] ?? view.totalA, endB = view.rowStartB[row + 1] ?? view.totalB;
+    out.push(`A ${String(view.rowStartA[row] + 1).padStart(w)} ${A.slice(s, e)} ${endA}`,
+      `  ${' '.repeat(w)} ${mid}`,
+      `B ${String(view.rowStartB[row] + 1).padStart(w)} ${B.slice(s, e)} ${endB}`, '');
+  }
+  download('alignment.txt', out.join('\n'));
+});
+$('dl-json').addEventListener('click', () => {
+  const r = view.result;
+  if (!r) return;
+  const { alignedA, alignedB, ...summary } = r;
+  download('alignment-report.json', JSON.stringify({ generatedAt: new Date().toISOString(), scoring: { match: 1, mismatch: -1, gap: -2 }, ...summary }, null, 2), 'application/json');
+});
 
-$('km-btn').addEventListener('click', (ev) => busy(ev.target, 'Counting…', $('km-error'), async () => {
-  if (!cleanSeq($('seq-k').value)) { $('seq-k').value = $('seq-a').value; updK(); }
+/* =====================================================================
+   K-MERS
+   ===================================================================== */
+const updK = bindSeqInput($('seq-k'), $('meta-k'), $('err-k'), $('file-k'));
+$('km-use-a').addEventListener('click', () => { $('seq-k').value = $('seq-a').value; updK(); });
+// Random 50,000 bp with two planted motifs, so the most frequent k-mers are meaningful.
+$('km-example').addEventListener('click', () => {
+  const a = 'ACGT', parts = [];
+  const motifs = ['TATAAAAG', 'GGGCGGGC'];
+  for (let i = 0; i < 250; i++) {
+    let chunk = '';
+    for (let j = 0; j < 192; j++) chunk += a[(Math.random() * 4) | 0];
+    parts.push(chunk, motifs[i % 3 === 0 ? 1 : 0]);
+  }
+  $('seq-k').value = parts.join('');
+  updK();
+  toast('Loaded 50,000 bp with the motifs TATAAAAG and GGGCGGGC planted in it.', 'success');
+});
+let kmerResult = null;
+
+$('km-btn').addEventListener('click', (e) => runBusy(e.currentTarget, 'Counting…', async () => {
+  if (!updK().length && updA().length) { $('seq-k').value = $('seq-a').value; updK(); }
+  requireValid(updK(), 'The sequence');
   const r = await api('/api/kmers', { seq: $('seq-k').value, k: Number($('km-k').value), top: Number($('km-top').value) });
+  kmerResult = r;
+  $('km-empty').hidden = true;
   $('km-results').hidden = false;
-  tiles($('km-tiles'), [
-    { label: 'k-mers indexed', value: fmtInt(r.total), note: `${fmtInt(r.length)} bp sequence` },
-    { label: 'Distinct k-mers', value: fmtInt(r.distinct), note: `of ${r.k <= 15 ? fmtInt(4 ** r.k) : '4^' + r.k} possible` },
-    { label: 'Table memory', value: fmtBytes(r.memoryBytes), note: 'hash table estimate' },
-    { label: 'Index time', value: fmtMs(r.ms), note: 'rolling 2-bit encoding' },
+  $('km-summary').textContent = `${fmtInt(r.length)} bp indexed with k = ${r.k}`;
+  const possible = r.k <= 15 ? fmtInt(4 ** r.k) : `4^${r.k}`;
+  kpis($('km-kpis'), [
+    { label: 'k-mers indexed', value: fmtInt(r.total), note: `Windows of length ${r.k}` },
+    { label: 'Distinct k-mers', value: fmtInt(r.distinct), note: `Out of ${possible} possible` },
+    { label: 'Table memory', value: fmtBytes(r.memoryBytes), note: 'Hash-table estimate' },
+    { label: 'Index time', value: fmtMs(r.ms), note: 'Rolling 2-bit encoding, O(n)' },
   ]);
   $('km-chart-title').textContent = `Top ${r.top.length} most frequent ${r.k}-mers`;
+  table($('km-table'), ['#', { t: 'k-mer', l: true }, 'Count', 'Share'],
+    r.top.map((d, i) => [i + 1, { v: d.kmer, cls: 'mono' }, fmtInt(d.count), fmtPct(d.count / r.total, 3)]));
   mountChart($('km-chart'), () => renderBars($('km-chart'), r));
 }));
+$('km-dl').addEventListener('click', () => {
+  if (!kmerResult) return;
+  download(`top-${kmerResult.k}-mers.csv`, toCsv([['rank', 'kmer', 'count', 'share'],
+    ...kmerResult.top.map((d, i) => [i + 1, d.kmer, d.count, (d.count / kmerResult.total).toFixed(6)])]), 'text/csv');
+});
 
 function renderBars(el, r) {
   const data = r.top, W = el.clientWidth || 600;
-  const labelW = Math.min(W * 0.45, r.k * 7.6 + 14), valueW = 56, rowH = 26, barH = 16;
-  const iw = Math.max(40, W - labelW - valueW), H = data.length * rowH + 6;
+  const labelW = Math.min(W * 0.45, r.k * 7.4 + 16), valueW = 64, rowH = 26, barH = 16;
+  const iw = Math.max(40, W - labelW - valueW), H = data.length * rowH + 4;
   const max = Math.max(1, ...data.map((d) => d.count));
-  const xs = (v) => (v / max) * iw;
   let body = '';
   data.forEach((d, i) => {
-    const y = i * rowH + (rowH - barH) / 2, w = Math.max(2, xs(d.count)), x0 = labelW, rr = Math.min(4, w / 2);
+    const y = i * rowH + (rowH - barH) / 2, w = Math.max(2, (d.count / max) * iw), x0 = labelW, rr = Math.min(4, w / 2);
     const path = `M${x0},${y}H${x0 + w - rr}Q${x0 + w},${y} ${x0 + w},${y + rr}V${y + barH - rr}Q${x0 + w},${y + barH} ${x0 + w - rr},${y + barH}H${x0}Z`;
+    const label = d.kmer.length > 22 ? d.kmer.slice(0, 20) + '…' : d.kmer;
     body += `<g class="bar" data-i="${i}">
       <rect x="0" y="${i * rowH}" width="${W}" height="${rowH}" fill="transparent"/>
-      <text class="label-mono" x="${labelW - 10}" y="${y + barH / 2 + 4}" text-anchor="end">${d.kmer.length > 24 ? d.kmer.slice(0, 22) + '…' : d.kmer}</text>
+      <text class="label-mono" x="${labelW - 10}" y="${y + barH / 2 + 4}" text-anchor="end">${label}</text>
       <path d="${path}" fill="var(--series-1)"/>
       <text class="value" x="${x0 + w + 6}" y="${y + barH / 2 + 4}">${fmtInt(d.count)}</text>
     </g>`;
   });
   el.innerHTML = `<svg height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Most frequent k-mers">
-    <line class="axis" x1="${labelW}" x2="${labelW}" y1="0" y2="${H - 6}"/>${body}</svg>`;
+    <line class="axis" x1="${labelW}" x2="${labelW}" y1="0" y2="${H - 4}"/>${body}</svg>`;
   el.querySelectorAll('.bar').forEach((g) => {
     const d = data[Number(g.dataset.i)];
     g.addEventListener('mousemove', (ev) => showTip(`<div class="t-head" style="font-family:var(--mono)">${d.kmer}</div>
@@ -363,71 +584,107 @@ function renderBars(el, r) {
   });
 }
 
-// ================================================================== OPS
-const updO = bindCount($('seq-o'), $('count-o'));
+/* =====================================================================
+   SEQUENCE OPERATIONS
+   ===================================================================== */
+const updO = bindSeqInput($('seq-o'), $('meta-o'), $('err-o'), null);
+const SHORT_SEQ = 'ACGTTGCAACGTGATTACAGATTACA';
+const SHORT_SCRIPT = 'insert 4 GGG\nerase 0 2\nfind GATTACA\nfindall ACG\nat 10\nset 0 T\nat 0\ninsert 0 TTTT\nerase 5 3';
+const LONG_SCRIPT = '# 100,000 bp: positions in the middle make the list walk ~50,000 nodes\ninsert 50000 GATTACA\nfind GATTACA\nfindall ACGTA\nat 75000\nset 75000 G\nerase 25000 100\ninsert 0 TTTTTTTTTT\nat 90000\nerase 99000 500';
+$('seq-o').value = SHORT_SEQ; $('ops-script').value = SHORT_SCRIPT; updO();
+$('ops-short').addEventListener('click', () => { $('seq-o').value = SHORT_SEQ; $('ops-script').value = SHORT_SCRIPT; updO(); });
 $('ops-random').addEventListener('click', () => {
-  $('seq-o').value = randomDna(100000);
+  const a = 'ACGT', out = new Array(100000);
+  for (let i = 0; i < out.length; i++) out[i] = a[(Math.random() * 4) | 0];
+  $('seq-o').value = out.join('');
+  $('ops-script').value = LONG_SCRIPT;
   updO();
-  $('ops-script').value = 'insert 50000 GATTACA\nfind GATTACA\nfindall ACGTA\nat 75000\nset 75000 G\nerase 25000 100\ninsert 0 TTTTTTTTTT\nat 99990\nerase 99000 500';
 });
-
-$('ops-btn').addEventListener('click', (ev) => busy(ev.target, 'Running…', $('ops-error'), async () => {
-  const r = await api('/api/ops', { seq: $('seq-o').value, script: $('ops-script').value });
-  $('ops-results').hidden = false;
-  const totA = r.steps.reduce((s, x) => s + x.array.us, 0), totL = r.steps.reduce((s, x) => s + x.list.us, 0);
-  tiles($('ops-tiles'), [
-    { label: 'Final length', value: fmtInt(r.finalLength) + ' bp', note: `started at ${fmtInt(r.initialLength)} bp` },
-    { label: 'Structures agree', value: r.identical && r.finalLength === r.listLength ? 'Yes' : 'No', note: 'array and list hold identical bases' },
-    { label: 'Total time, array', value: fmtMs(totA / 1000) },
-    { label: 'Total time, linked list', value: fmtMs(totL / 1000) },
-    { label: 'Memory, array', value: fmtBytes(r.arrayMemoryBytes), note: 'capacity, 1 byte per base' },
-    { label: 'Memory, linked list', value: fmtBytes(r.listMemoryBytes), note: '24-byte node per base' },
-  ]);
-  table($('ops-table'),
-    ['#', { t: 'Operation', l: true }, { t: 'Array result', l: true }, 'Array time', { t: 'Linked-list result', l: true }, 'List time', { t: 'Faster', l: true }],
-    r.steps.map((s, i) => {
-      const faster = !s.array.ok || !s.list.ok ? '—' : Math.max(s.array.us, s.list.us) < 1 ? '≈ same (below 1 µs)' : s.array.us <= s.list.us
-        ? `Array ${p3(s.list.us / Math.max(s.array.us, 1e-3))}×` : `List ${p3(s.array.us / Math.max(s.list.us, 1e-3))}×`;
-      return [i + 1, { v: s.op, cls: 'mono' },
-        { v: s.array.result, cls: 'mono' + (s.array.ok ? '' : ' fail') }, fmtMs(s.array.us / 1000),
-        { v: s.list.result, cls: 'mono' + (s.list.ok ? '' : ' fail') }, fmtMs(s.list.us / 1000),
-        { v: faster, cls: 'l' }];
-    }));
-  $('ops-preview').textContent = r.preview || '(empty)';
-  $('ops-final-note').textContent = r.truncated ? `first ${fmtInt(r.preview.length)} of ${fmtInt(r.finalLength)} bp` : `${fmtInt(r.finalLength)} bp`;
+document.querySelectorAll('.chip').forEach((c) => c.addEventListener('click', () => {
+  const t = $('ops-script');
+  t.value = t.value.replace(/\s*$/, '') + (t.value.trim() ? '\n' : '') + c.dataset.tpl;
+  t.focus();
+  t.setSelectionRange(t.value.length, t.value.length);
 }));
 
-// ================================================================== PERF
+$('ops-btn').addEventListener('click', (e) => runBusy(e.currentTarget, 'Running…', async () => {
+  const a = updO();
+  if (a.invalid.length) throw new Error('The starting sequence contains invalid characters.');
+  const r = await api('/api/ops', { seq: $('seq-o').value, script: $('ops-script').value });
+  $('ops-empty').hidden = true;
+  $('ops-results').hidden = false;
+  const totA = r.steps.reduce((s, x) => s + x.array.us, 0), totL = r.steps.reduce((s, x) => s + x.list.us, 0);
+  const failed = r.steps.filter((s) => !s.array.ok).length;
+  $('ops-summary').textContent = `${r.steps.length} operation${r.steps.length === 1 ? '' : 's'} on ${fmtInt(r.initialLength)} bp${failed ? ` · ${failed} rejected` : ''}`;
+  const agree = r.identical && r.finalLength === r.listLength;
+  kpis($('ops-kpis'), [
+    { label: 'Final length', value: `${fmtInt(r.finalLength)} bp`, note: `Started at ${fmtInt(r.initialLength)} bp` },
+    { label: 'Structures agree', value: agree ? '<span class="badge good">✓ Identical</span>' : '<span class="badge bad">✗ Differ</span>', note: 'Array and list hold the same bases' },
+    { label: 'Total time', value: `${fmtMs(totA / 1000)} <span class="muted small">vs</span> ${fmtMs(totL / 1000)}`, note: 'Array vs linked list' },
+    { label: 'Memory', value: `${fmtBytes(r.arrayMemoryBytes)} <span class="muted small">vs</span> ${fmtBytes(r.listMemoryBytes)}`, note: 'Array vs linked list' },
+  ]);
+  table($('ops-table'),
+    ['#', { t: 'Operation', l: true }, { t: 'Array result', l: true }, 'Array time', { t: 'Linked-list result', l: true }, 'List time', { t: 'Comparison', l: true }],
+    r.steps.map((s, i) => {
+      let cmp = '—';
+      if (s.array.ok && s.list.ok) {
+        if (Math.max(s.array.us, s.list.us) < 1) cmp = '<span class="muted">≈ same (under 1 µs)</span>';
+        else if (s.array.us <= s.list.us) cmp = `Array ${p3(ratio(s.list.us, Math.max(s.array.us, 1e-3)))}× faster`;
+        else cmp = `List ${p3(ratio(s.array.us, Math.max(s.list.us, 1e-3)))}× faster`;
+      }
+      return [i + 1, { v: esc(s.op), cls: 'mono' },
+        { v: `<span title="${esc(s.array.result)}">${esc(s.array.result)}</span>`, cls: 'mono clip' + (s.array.ok ? '' : ' fail') }, fmtMs(s.array.us / 1000),
+        { v: `<span title="${esc(s.list.result)}">${esc(s.list.result)}</span>`, cls: 'mono clip' + (s.list.ok ? '' : ' fail') }, fmtMs(s.list.us / 1000),
+        { v: cmp, cls: 'l' }];
+    }));
+  $('ops-preview').textContent = r.preview || '(empty)';
+  $('ops-final-note').textContent = r.truncated ? `First ${fmtInt(r.preview.length)} of ${fmtInt(r.finalLength)} bp` : `${fmtInt(r.finalLength)} bp`;
+}));
+
+/* =====================================================================
+   PERFORMANCE
+   ===================================================================== */
 const METRICS = [
   { key: 'buildMs', title: 'Build (append n bases)', ms: (v) => v },
   { key: 'traverseMs', title: 'Sequential traversal', ms: (v) => v },
-  { key: 'accessUs', title: 'Random access, per operation', ms: (v) => v / 1000 },
+  { key: 'accessUs', title: 'Random access, per lookup', ms: (v) => v / 1000 },
   { key: 'insertUs', title: 'Insert 10 bases, per operation', ms: (v) => v / 1000 },
   { key: 'eraseUs', title: 'Erase 10 bases, per operation', ms: (v) => v / 1000 },
   { key: 'searchMs', title: 'KMP search, all matches', ms: (v) => v },
   { key: 'memoryBytes', title: 'Memory', bytes: true },
 ];
+let benchResult = null;
 
-$('bench-quick').addEventListener('click', (ev) => runBench(ev.target, true));
-$('bench-full').addEventListener('click', (ev) => runBench(ev.target, false));
-function runBench(btn, quick) {
-  return busy(btn, 'Running…', $('bench-error'), async () => {
-    const r = await api('/api/bench?quick=' + (quick ? 1 : 0));
-    showBench(r);
-  });
+$('bench-quick').addEventListener('click', (e) => runBusy(e.currentTarget, 'Running…', () => runBench(true)));
+$('bench-full').addEventListener('click', (e) => runBusy(e.currentTarget, 'Running…', () => runBench(false)));
+async function runBench(quick) {
+  const r = await api('/api/bench?quick=' + (quick ? 1 : 0));
+  benchResult = r;
+  showBench(r, quick);
 }
 
-function showBench(r) {
+function showBench(r, quick) {
   $('bench-empty').hidden = true;
   $('bench-results').hidden = false;
-  $('bench-tables').hidden = false;
   const ns = [...new Set(r.structures.map((s) => s.n))];
-  const pick = (name, m) => ns.map((n) => {
-    const row = r.structures.find((s) => s.n === n && s.structure === name);
-    return m.bytes ? row[m.key] : m.ms(row[m.key]);
-  });
-  const box = $('bench-charts');
-  box.innerHTML = METRICS.map((_, i) => `<div class="chart" id="bc-${i}"></div>`).join('');
+  const nMax = ns[ns.length - 1];
+  const row = (name, n) => r.structures.find((s) => s.n === n && s.structure === name);
+  const A = row('array', nMax), L = row('linked list', nMax);
+  $('bench-summary').textContent = `${quick ? 'Quick' : 'Full'} run · largest n = ${fmtInt(nMax)} bases · ${new Date().toLocaleTimeString()}`;
+
+  const aln = r.alignLow[r.alignLow.length - 1];
+  const searchRatio = ratio(L.searchMs, A.searchMs);
+  const findings = [
+    { big: fmtRatio(ratio(L.accessUs, A.accessUs)), what: 'Slower random access in the linked list', why: `${fmtMs(L.accessUs / 1000)} vs ${fmtMs(A.accessUs / 1000)} per lookup: O(n) pointer walk vs O(1) indexing.` },
+    { big: fmtRatio(ratio(L.insertUs, A.insertUs)), what: 'Slower insert in the linked list', why: `Both are O(n), but memmove streams memory while the list chases pointers it cannot prefetch.` },
+    { big: fmtRatio(ratio(L.memoryBytes, A.memoryBytes)), what: 'More memory in the linked list', why: `${r.nodeBytes} B per node (${r.nodeHeapBytes} B on the heap) vs 1 B per base in the array.` },
+    { big: searchRatio > 0.8 && searchRatio < 1.25 ? '≈ 1×' : fmtRatio(searchRatio), what: 'KMP search cost, list vs array', why: 'Search is a single linear pass on both structures. Branching per character dominates, not layout.' },
+  ];
+  if (aln) findings.push({ big: fmtMs(aln.ms), what: `To align ${fmtInt(aln.n)} bp pairs`, why: `At ${fmtPct(r.lowRate, 0)} mutation; a full DP table would need ${fmtBytes((aln.n + 1) * (aln.m + 1) * 8)}.` });
+  $('findings').innerHTML = findings.map((f) => `<div class="finding"><div class="big">${f.big}</div><div class="what">${f.what}</div><div class="why">${f.why}</div></div>`).join('');
+
+  const pick = (name, m) => ns.map((n) => { const x = row(name, n); return m.bytes ? x[m.key] : m.ms(x[m.key]); });
+  $('bench-charts').innerHTML = METRICS.map((_, i) => `<div class="chart" id="bc-${i}"></div>`).join('');
   METRICS.forEach((m, i) => {
     const series = [
       { name: 'Array', color: 'var(--series-1)', values: pick('array', m) },
@@ -436,29 +693,36 @@ function showBench(r) {
     mountChart($('bc-' + i), () => lineChart($('bc-' + i), { title: m.title, xs: ns, series, fmt: m.bytes ? fmtBytes : fmtMs, bytes: m.bytes }));
   });
 
-  table($('t-struct'), ['n', { t: 'Structure', l: true }, 'Build', 'Traverse', 'Random access / op', 'Insert / op', 'Erase / op', 'Search', 'Memory'],
+  table($('t-struct'), ['n', { t: 'Structure', l: true }, 'Build', 'Traverse', 'Random access', 'Insert', 'Erase', 'KMP search', 'Memory'],
     r.structures.map((s) => [fmtInt(s.n), { v: s.structure, cls: 'l' }, fmtMs(s.buildMs), fmtMs(s.traverseMs),
       fmtMs(s.accessUs / 1000), fmtMs(s.insertUs / 1000), fmtMs(s.eraseUs / 1000), fmtMs(s.searchMs), fmtBytes(s.memoryBytes)]));
-  $('node-note').textContent = `Each linked-list node is ${r.nodeBytes} B (1 B base + padding + two pointers); the allocator hands out ${r.nodeHeapBytes} B blocks.`;
-  table($('t-mem'), ['n', 'Char array', '2-bit packed', 'Linked list (sizeof)', 'Linked list (heap)', '12-mer table'],
+  $('node-note').textContent = `A list node is ${r.nodeBytes} B (1 B base, padding, two pointers); the allocator hands out ${r.nodeHeapBytes} B blocks.`;
+  table($('t-mem'), ['n', 'Char array', '2-bit packed', 'List (sizeof)', 'List (heap)', '12-mer table'],
     r.memory.map((m) => [fmtInt(m.n), fmtBytes(m.charArray), fmtBytes(m.packed), fmtBytes(m.listSizeof), fmtBytes(m.listHeap), fmtBytes(m.kmerTable)]));
-  table($('t-alnmem'), ['n', 'Full NW scores', 'Full NW traceback', 'Linear-space score', 'Banded w = 64', 'Banded w = 512'],
+  table($('t-alnmem'), ['n', 'Full scores', 'Full traceback', 'Linear space', 'Band w=64', 'Band w=512'],
     r.alignmentMemory.map((a) => [fmtInt(a.n), fmtBytes(a.fullScores), fmtBytes(a.fullTraceback), fmtBytes(a.linearScore), fmtBytes(a.band64), fmtBytes(a.band512)]));
   const alnRows = (rate, rows) => rows.map((a) => [fmtPct(rate, 0), fmtInt(a.n), fmtInt(a.m), a.band,
-    { v: a.proven ? '<span class="badge good">✓ yes</span>' : '<span class="badge warn">not proven</span>', cls: 'l' },
+    { v: a.proven ? '<span class="badge good">✓ Yes</span>' : '<span class="badge warn">Not proven</span>', cls: 'l' },
     fmtMs(a.ms), fmtInt(a.cells), fmtBytes(a.tracebackBytes), fmtPct(a.identity), a.jaccard.toFixed(3),
-    { v: a.exact === null ? 'skipped (O(nm))' : a.exact === a.score ? `${fmtInt(a.exact)} ✓ matches` : `${fmtInt(a.exact)} ✗ differs`, cls: 'l' }]);
-  table($('t-aln'), ['Mutation', 'n', 'm', 'Band', { t: 'Proven', l: true }, 'Time', 'DP cells', 'Traceback', 'Identity', '12-mer Jaccard', { t: 'Exact NW check', l: true }],
+    { v: a.exact === null ? '<span class="muted">Skipped (O(n·m))</span>' : a.exact === a.score ? `<span class="badge good">✓ ${fmtInt(a.exact)}</span>` : `<span class="badge bad">✗ ${fmtInt(a.exact)}</span>`, cls: 'l' }]);
+  table($('t-aln'), ['Mutation', 'n', 'm', 'Band', { t: 'Optimal', l: true }, 'Time', 'DP cells', 'Traceback', 'Identity', '12-mer Jaccard', { t: 'Exact score check', l: true }],
     [...alnRows(r.lowRate, r.alignLow), ...alnRows(r.highRate, r.alignHigh)]);
 }
 
-// log-log line chart with 2 series, crosshair + tooltip
+$('bench-dl').addEventListener('click', () => {
+  if (!benchResult) return;
+  download('benchmark.csv', toCsv([
+    ['n', 'structure', 'build_ms', 'traverse_ms', 'access_us', 'insert_us', 'erase_us', 'search_ms', 'memory_bytes'],
+    ...benchResult.structures.map((s) => [s.n, s.structure, s.buildMs, s.traverseMs, s.accessUs, s.insertUs, s.eraseUs, s.searchMs, s.memoryBytes]),
+  ]), 'text/csv');
+});
+
+// Log-log line chart with two series, crosshair and tooltip.
 function lineChart(el, { title, xs, series, fmt, bytes }) {
-  const W = el.clientWidth || 320, H = 210, m = { l: 58, r: 14, t: 30, b: 28 };
+  const W = el.clientWidth || 320, H = 220, m = { l: 60, r: 14, t: 32, b: 28 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const vals = series.flatMap((s) => s.values).filter((v) => v > 0);
-  const vmin = Math.min(...vals), vmax = Math.max(...vals);
-  // Candidate ticks: powers of ten for time; 1/10/100 × 1024^k for bytes so labels read 1 KB, 10 KB…
+  const vmin = vals.length ? Math.min(...vals) : 1, vmax = vals.length ? Math.max(...vals) : 10;
   const cands = [];
   if (bytes) { for (let k = 0; k <= 5; k++) for (const mul of [1, 10, 100]) cands.push(mul * 1024 ** k); }
   else { for (let e = -9; e <= 6; e++) cands.push(10 ** e); }
@@ -474,11 +738,10 @@ function lineChart(el, { title, xs, series, fmt, bytes }) {
   const y = (v) => m.t + ih - ((Math.log10(Math.max(v, tLo)) - lo) / (hi - lo)) * ih;
   let grid = '';
   for (const v of ticks) {
-    const label = bytes ? fmtBytes(v) : fmtMs(v);
     grid += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/>` +
-      `<text x="${m.l - 6}" y="${y(v) + 3.5}" text-anchor="end">${label}</text>`;
+      `<text x="${m.l - 8}" y="${y(v) + 3.5}" text-anchor="end">${bytes ? fmtBytes(v) : fmtMs(v)}</text>`;
   }
-  const xt = xs.map((n, i) => `<text x="${x(n)}" y="${H - 8}" text-anchor="${xs.length > 1 && i === 0 ? 'start' : xs.length > 1 && i === xs.length - 1 ? 'end' : 'middle'}">n = ${fmtCompact(n)}</text>`).join('');
+  const xt = xs.map((n, i) => `<text x="${x(n)}" y="${H - 6}" text-anchor="${xs.length > 1 && i === 0 ? 'start' : xs.length > 1 && i === xs.length - 1 ? 'end' : 'middle'}">n = ${fmtCompact(n)}</text>`).join('');
   const lines = series.map((s) => {
     const d = s.values.map((v, i) => (i ? 'L' : 'M') + x(xs[i]).toFixed(1) + ',' + y(v).toFixed(1)).join('');
     const dots = s.values.map((v, i) => `<circle cx="${x(xs[i])}" cy="${y(v)}" r="4" fill="${s.color}" stroke="var(--surface)" stroke-width="2"/>`).join('');
@@ -499,10 +762,14 @@ function lineChart(el, { title, xs, series, fmt, bytes }) {
     const cx = x(xs[best]);
     cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible');
     const [a, l] = series.map((s) => s.values[best]);
-    const ratio = a > 0 && l > 0 ? (l >= a ? `Linked list ${p3(l / a)}× ${bytes ? 'larger' : 'slower'}` : `Array ${p3(a / l)}× ${bytes ? 'larger' : 'slower'}`) : '';
+    const word = bytes ? 'larger' : 'slower';
+    const foot = a > 0 && l > 0 ? (l >= a ? `Linked list ${p3(l / a)}× ${word}` : `Array ${p3(a / l)}× ${word}`) : '';
     showTip(`<div class="t-head">${title} · n = ${fmtInt(xs[best])}</div>` +
       series.map((s) => `<div class="t-row"><i class="dot" style="background:${s.color}"></i>${s.name}<b>${fmt(s.values[best])}</b></div>`).join('') +
-      (ratio ? `<div class="t-foot">${ratio}</div>` : ''), ev.clientX, ev.clientY);
+      (foot ? `<div class="t-foot">${foot}</div>` : ''), ev.clientX, ev.clientY);
   });
   hit.addEventListener('mouseleave', () => { cross.setAttribute('visibility', 'hidden'); hideTip(); });
 }
+
+// ------------------------------------------------------------------ start
+selectPage(location.hash.slice(1) || 'align');

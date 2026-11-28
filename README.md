@@ -9,7 +9,7 @@ make            # builds build/dna_align and build/tests (tests use ASan + UBSan
 make test       # randomised correctness tests
 make demo       # walk-through of every feature, incl. a 100,000 x 100,000 alignment
 make bench      # performance + memory tables (results.md holds a saved run)
-make ui         # web UI at http://127.0.0.1:8000 (Python 3 standard library, no installs)
+./start.sh      # web UI: builds if needed, opens http://localhost:8000 in your browser
 
 ./build/dna_align generate 100000 0.03 a.fa b.fa     # random sequence + 3%-mutated copy
 ./build/dna_align align a.fa b.fa                    # FASTA or raw text input
@@ -29,28 +29,35 @@ make ui         # web UI at http://127.0.0.1:8000 (Python 3 standard library, no
 | `src/benchmark.cpp` | Array vs list benchmarks, memory report, alignment benchmarks |
 | `src/main.cpp` | CLI |
 | `src/json_api.cpp`, `src/json.hpp` | `dna_align json …`: machine-readable output used by the web UI |
-| `ui/server.py` | Local web server; runs `build/dna_align json …` for each request |
+| `start.sh`, `ui/server.py` | Launcher and local web server (auto-build, free-port selection, runs `build/dna_align json …`) |
 | `ui/static/` | Web UI (HTML/CSS/JS, no external libraries) |
 | `tests/tests.cpp` | Randomised tests against `std::string` and exact NW |
 
 ## Web UI
 
 ```
-make            # build the C++ engine first
-make ui         # or: python3 ui/server.py --port 8000
+./start.sh        # or: make ui
 ```
 
-Then open http://127.0.0.1:8000. Every result in the browser is computed by the C++
-binary: the server writes the input to a temporary file, runs `build/dna_align json …`
-and returns its JSON. The server needs only the Python 3 standard library and listens on
-localhost only.
+That one command is all you need:
+- It builds the C++ engine if it is missing or out of date.
+- It starts a local server on port 8000, or the next free port if 8000 is taken.
+- It opens the app in your browser.
+
+Press Ctrl+C in the terminal to stop it. It needs Python 3 (standard library only) and a
+C++ compiler, which on macOS come with `xcode-select --install`.
+
+Opening `ui/static/index.html` directly does not work: the page needs the server to run the
+C++ engine, and it shows these instructions if you try. Every result in the browser is
+computed by the C++ binary. The server writes the input to a temporary file, runs
+`build/dna_align json …` and returns its JSON. It listens on localhost only.
 
 | Tab | What it does |
 |---|---|
-| **Align** | Paste or load two FASTA/raw sequences, or generate a random pair with a chosen mutation rate. Shows identity, score, matches, mismatches, gaps, band width and whether optimality was proven, time, memory and k-mer Jaccard. Includes a divergence chart along the alignment (click to jump) and a paged, colour-coded alignment viewer with "next difference". |
-| **Frequent k-mers** | Counts k-mers (k ≤ 31) and charts the top K, with total, distinct count, table memory and index time. |
+| **Alignment** | Paste, upload or drag in two FASTA/raw sequences, pick sample data, or generate a random pair with a chosen mutation rate. Input is validated as you type. Shows identity, score, optimality proof, column composition and run details. Includes a divergence chart (click to jump) and a paged, colour-coded viewer with previous/next difference. You can download the alignment (.txt) or a JSON report. |
+| **Frequent k-mers** | Counts k-mers (k ≤ 31) and shows the top K as a chart and a table, exportable as CSV. "Example with repeats" plants two motifs to show detection. |
 | **Sequence operations** | Runs a script (`insert`, `erase`, `find`, `findall`, `at`, `set`) on both the array and the linked list, and shows each step's result and time side by side. |
-| **Performance** | Runs the benchmark suite and draws log-log charts of array vs linked list for build, traversal, random access, insert, erase, search and memory, plus the memory and alignment tables. |
+| **Performance** | Quick or full benchmark run. Shows key-finding cards (for example "linked list N× slower at insert"), log-log charts for every operation, and memory and alignment tables, exportable as CSV. |
 
 Input limits: sequences up to 1,000,000 bases. An alignment fails cleanly if its band
 would need more than 512 MB of traceback.
