@@ -31,11 +31,44 @@ double timeMs(F&& f) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
-// Best of `reps` runs reduces noise from the OS scheduler.
+// Browsers coarsen their clocks (about 0.1 ms in Chrome, up to 1 ms elsewhere), so a
+// single fast operation can read as 0. Every sample therefore covers at least
+// kMinSampleMs: the work is repeated and the average per run is reported.
+#if defined(__EMSCRIPTEN__)
+constexpr double kMinSampleMs = 25.0;
+#else
+constexpr double kMinSampleMs = 5.0;
+#endif
+
+// Average time of f, for work that can be repeated as is. Runs batches of doubling
+// size under a single timer until one batch lasts at least kMinSampleMs.
+template <class F>
+double sampleMs(F&& f) {
+    for (std::size_t batch = 1;; batch *= 2) {
+        const double t = timeMs([&] { for (std::size_t i = 0; i < batch; ++i) f(); });
+        if (t >= kMinSampleMs || batch >= (std::size_t(1) << 24)) return t / double(batch);
+    }
+}
+
+// Average time of f, for work that changes its input: setup() restores the input
+// before each run and is not timed.
+template <class Setup, class F>
+double sampleMs(Setup&& setup, F&& f) {
+    double total = 0;
+    std::size_t runs = 0;
+    do {
+        setup();
+        total += timeMs(f);
+        ++runs;
+    } while (total < kMinSampleMs && runs < (std::size_t(1) << 20));
+    return total / double(runs);
+}
+
+// Best of `reps` samples reduces noise from the OS scheduler.
 template <class F>
 double bestMs(int reps, F&& f) {
     double best = 1e300;
-    for (int r = 0; r < reps; ++r) best = std::min(best, timeMs(f));
+    for (int r = 0; r < reps; ++r) best = std::min(best, sampleMs(f));
     return best;
 }
 
@@ -80,27 +113,19 @@ StructureRow benchOne(const char* name, const std::string& src, const Ops& ops,
         g_sink = g_sink + acc;
     });
 
-    // Array lookups take about 1 ns, below the clock's resolution for one pass, so
-    // repeat the passes until at least 2 ms have elapsed and average.
-    double accessTotal = 0;
-    std::size_t accessPasses = 0;
-    do {
-        accessTotal += timeMs([&] {
-            std::size_t acc = 0;
-            for (auto p : ops.accessPos) acc += static_cast<unsigned char>(base.at(p));
-            g_sink = g_sink + acc;
-        });
-        ++accessPasses;
-    } while (accessTotal < 2.0);
-    const double access = accessTotal / double(accessPasses);
+    const double access = sampleMs([&] {
+        std::size_t acc = 0;
+        for (auto p : ops.accessPos) acc += static_cast<unsigned char>(base.at(p));
+        g_sink = g_sink + acc;
+    });
 
-    Seq ins(base);
-    const double insert = timeMs([&] {
+    Seq ins;
+    const double insert = sampleMs([&] { ins = base; }, [&] {
         for (auto p : ops.insertPos) ins.insert(std::min(p, ins.size()), "ACGTACGTAC");
     });
 
-    Seq era(base);
-    const double erase = timeMs([&] {
+    Seq era;
+    const double erase = sampleMs([&] { era = base; }, [&] {
         for (auto p : ops.erasePos) if (era.size()) era.erase(p % era.size(), 10);
     });
 
@@ -178,7 +203,7 @@ std::vector<AlignmentBenchRow> benchAlignment(const std::vector<std::size_t>& si
         const std::string a = randomSequence(n, rng);
         const std::string b = mutate(a, rate, rng);
         AlignmentResult r;
-        const double t = timeMs([&] { r = adaptiveAlign(a, b); });
+        const double t = sampleMs([&] { r = adaptiveAlign(a, b); });
         KmerTable ka(12), kb(12);
         ka.addSequence(a);
         kb.addSequence(b);

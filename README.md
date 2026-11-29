@@ -30,8 +30,19 @@ make bench      # performance + memory tables (results.md holds a saved run)
 | `src/main.cpp` | CLI |
 | `src/json_api.cpp`, `src/json.hpp` | `dna_align json …`: machine-readable output used by the web UI |
 | `start.sh`, `ui/server.py` | Launcher and local web server (auto-build, free-port selection, runs `build/dna_align json …`) |
-| `ui/static/` | Web UI (HTML/CSS/JS, no external libraries) |
+| `ui/static/` | Web UI (HTML/CSS/JS, no external libraries); `engine-worker.js` runs the WebAssembly engine |
+| `docs/` | Built website for GitHub Pages (`make web`) |
 | `tests/tests.cpp` | Randomised tests against `std::string` and exact NW |
+
+## Live website
+
+**https://kishork-2007.github.io/Dsa-project/**: nothing to install, works on Windows,
+macOS and Linux in any current browser.
+
+The site is the same UI with the C++ engine compiled to WebAssembly, running in the
+visitor's browser; no server is involved. `make web` (needs Emscripten:
+`brew install emscripten`) rebuilds it into `docs/`, which GitHub Pages serves from the
+`main` branch. Rebuild and commit `docs/` after changing the C++ code or the UI.
 
 ## Web UI
 
